@@ -153,37 +153,6 @@ export default function Simulator() {
     setResults(null);
   };
 
-  const handleSliderChange = (symbol, newPercentage) => {
-    if (portfolio.length <= 1) return;
-    
-    const targetFraction = newPercentage / 100;
-    const currentTotalVal = currentPortfolioValue || 1;
-    const targetValForSymbol = targetFraction * currentTotalVal;
-    const remainingValForOthers = currentTotalVal - targetValForSymbol;
-    
-    const others = convertedPortfolio.filter(p => p.symbol !== symbol);
-    const currentOthersVal = others.reduce((acc, p) => acc + p.convertedValue, 0);
-    
-    const newPortfolio = portfolio.map(p => {
-      if (p.symbol === symbol) {
-        const convertedP = convertedPortfolio.find(x => x.symbol === symbol);
-        let newShares = Math.max(1, Math.round(targetValForSymbol / convertedP.convertedPrice));
-        return { ...p, shares: newShares };
-      } else {
-        if (currentOthersVal === 0) return p;
-        const convertedP = convertedPortfolio.find(x => x.symbol === p.symbol);
-        let theirCurrentVal = convertedP.convertedValue;
-        let theirFractionOfOthers = theirCurrentVal / currentOthersVal;
-        let theirNewVal = theirFractionOfOthers * remainingValForOthers;
-        let newShares = Math.max(1, Math.round(theirNewVal / convertedP.convertedPrice));
-        return { ...p, shares: newShares };
-      }
-    });
-    
-    setPortfolio(newPortfolio);
-    setResults(null);
-  };
-
   const runAnalysis = async () => {
     if (portfolio.length === 0) return;
     setIsAnalyzing(true);
@@ -333,22 +302,24 @@ export default function Simulator() {
                             <div style={{ fontSize: '0.9rem', color: '#f4f6ff', fontWeight: 'bold' }}>{p.symbol}</div>
                             <div style={{ fontSize: '0.75rem', color: '#8a93b2' }}>
                               Val: {formatPrice(pVal, cur, { symbol: p.symbol })}
-                              {cur !== targetCurrency && ` (₹${Math.round(pVal * (exchangeRates[cur] || 83.5)).toLocaleString('en-IN')})`}
+                              {cur !== targetCurrency && !formatPrice(pVal, cur, { symbol: p.symbol }).includes('≈') && ` (₹${Math.round(pVal * (exchangeRates[cur] || 83.5)).toLocaleString('en-IN')})`}
                               {` · `}{formatPrice(p.price, cur, { symbol: p.symbol })}/sh
                             </div>
                           </div>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end' }}>
-                            <span style={{ fontSize: '0.65rem', color: '#6b7398', marginBottom: '2px' }}>Shares</span>
-                            <input type="number" min="1" value={p.shares} onChange={(e) => handleSharesChange(p.symbol, e.target.value)} style={{ width: '70px', background: 'rgba(18,20,48,0.8)', border: '1px solid rgba(34,211,238,0.3)', color: '#22d3ee', borderRadius: '6px', padding: '6px', textAlign: 'center', fontSize: '0.9rem', fontWeight: 'bold', outline: 'none' }} />
+                            <span style={{ fontSize: '0.65rem', color: '#6b7398', marginBottom: '2px' }}>Units</span>
+                            <input type="number" min="0" step="1" value={p.shares} onChange={(e) => handleSharesChange(p.symbol, e.target.value)} style={{ width: '70px', background: 'rgba(18,20,48,0.8)', border: '1px solid rgba(34,211,238,0.3)', color: '#22d3ee', borderRadius: '6px', padding: '6px', textAlign: 'center', fontSize: '0.9rem', fontWeight: 'bold', outline: 'none' }} />
                           </div>
                           <button onClick={() => {setPortfolio(portfolio.filter(x => x.symbol !== p.symbol)); setResults(null);}} style={{ background: 'rgba(251,113,133,0.1)', color: '#fb7185', border: 'none', borderRadius: '6px', width: '30px', height: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', fontSize: '1.2rem', transition: 'background 0.2s' }} className="delete-btn">×</button>
                         </div>
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '5px' }}>
-                        <input type="range" min="0" max="100" step="0.1" value={pPct} onChange={(e) => handleSliderChange(p.symbol, Number(e.target.value))} style={{ flex: 1, accentColor: '#22d3ee', cursor: 'pointer' }} />
+                        <div title="Share of total portfolio value" style={{ flex: 1, height: '6px', background: 'rgba(76,64,140,0.4)', borderRadius: '3px', overflow: 'hidden' }}>
+                          <div style={{ width: `${Math.min(100, pPct)}%`, height: '100%', background: '#22d3ee', borderRadius: '3px', transition: 'width 0.2s ease' }} />
+                        </div>
                         <span style={{ fontSize: '0.85rem', color: '#e6e9f7', width: '45px', textAlign: 'right' }}>{pPct.toFixed(1)}%</span>
                       </div>
                       
