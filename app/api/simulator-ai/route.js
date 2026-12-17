@@ -3,6 +3,7 @@ import YahooFinanceClass from 'yahoo-finance2';
 import * as math from 'mathjs';
 import { jStat } from 'jstat';
 import { callAI } from '../../lib/ai-provider';
+import { rateLimit, clientIp } from '../../../lib/rateLimit';
 
 const yahooFinance = new YahooFinanceClass({ suppressNotices: ['yahooSurvey'] });
 
@@ -19,6 +20,8 @@ function setCache(key, data) {
 }
 
 export async function POST(request) {
+  const rl = rateLimit(`sim:${clientIp(request)}`, 20, 10 * 60 * 1000);
+  if (!rl.ok) return NextResponse.json({ error: `Too many simulations. Try again in ${rl.retryAfter}s.` }, { status: 429 });
   let reqBody = {};
   try {
     reqBody = await request.json();

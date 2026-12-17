@@ -94,6 +94,22 @@ export default function Home() {
     } catch {
       localStorage.removeItem('investiq_user');
     }
+    // The server session cookie is the source of truth: refresh the profile, or sign out
+    // if the session is missing/expired (e.g. logins from before secure sessions existed).
+    fetch('/api/auth', { cache: 'no-store' })
+      .then(async (res) => {
+        if (res.status === 401) {
+          localStorage.removeItem('investiq_user');
+          setUser(null);
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        if (data?.user) {
+          setUser(data.user);
+          localStorage.setItem('investiq_user', JSON.stringify(data.user));
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Poll for system updates (runs on all installed devices: Android, iOS, PC desktop)
@@ -143,7 +159,7 @@ export default function Home() {
     if (!user) return;
     const fetchNotifs = async () => {
       try {
-        const res = await fetch(`/api/user/notifications?email=${encodeURIComponent(user.email)}`);
+        const res = await fetch('/api/user/notifications');
         const data = await res.json();
         if (data.count !== undefined) setNotifCount(data.count);
       } catch (e) { console.error(e); }
@@ -169,6 +185,11 @@ export default function Home() {
   const handleLogout = () => {
     setUser(null);
     localStorage.removeItem('investiq_user');
+    fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'logout' }),
+    }).catch(() => {});
   };
 
   const handleUpdateUser = (updatedUser) => {
@@ -247,7 +268,7 @@ export default function Home() {
   }
 
 
-  if (user.email === 'alapatisubhashchowdary1233@gmail.com' || user.email === 'investiq.helpdesk@gmail.com') {
+  if (user.isAdmin) {
     return (
       <div className="app-layout">
         <div className="main-content" style={{ marginLeft: 0 }}>
@@ -369,7 +390,7 @@ export default function Home() {
               fetch('/api/user/notifications', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email: user.email })
+                body: JSON.stringify({})
               }).catch(console.error);
             }
           }}>

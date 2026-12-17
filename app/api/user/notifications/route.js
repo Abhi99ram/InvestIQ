@@ -1,68 +1,35 @@
 import { NextResponse } from 'next/server';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../../lib/prisma';
+import { requireUser } from '../../../../lib/auth';
 
-const globalForPrisma = global;
-const prisma = globalForPrisma.prisma || new PrismaClient();
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
+export const dynamic = 'force-dynamic';
 
-export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const email = searchParams.get('email');
-
-  if (!email) {
-    return NextResponse.json({ error: 'Email required' }, { status: 400 });
+function readAlerts(user) {
+  if (Array.isArray(user.alerts)) return user.alerts;
+  if (typeof user.alerts === 'string') {
+    try { return JSON.parse(user.alerts); } catch { return []; }
   }
-
-  try {
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      return NextResponse.json({ count: 0, alerts: [], error: 'User not found' }, { status: 200 });
-    }
-
-    let alerts = [];
-    if (user.alerts && Array.isArray(user.alerts)) alerts = user.alerts;
-    else if (typeof user.alerts === 'string') {
-      try { alerts = JSON.parse(user.alerts); } catch (e) {}
-    }
-
-    const count = alerts.filter(a => a.triggered === true).length;
-    return NextResponse.json({ count, alerts: alerts.filter(a => a.triggered === true) });
-  } catch (error) {
-    console.error(error);
-    return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
-  }
+  return [];
 }
 
+// Triggered alerts for the logged-in user.
+export async function GET(request) {
+  const { user, error } = await requireUser(request);
+  if (error) return error;
+  const triggered = readAlerts(user).filter(a => a.triggered === true);
+  return NextResponse.json({ count: triggered.length, alerts: triggered });
+}
+
+// Mark the logged-in user's triggered alerts as seen.
 export async function POST(request) {
+  const { user, error } = await requireUser(request);
+  if (error) return error;
   try {
-    const { email } = await request.json();
-    if (!email) return NextResponse.json({ error: 'Email required' }, { status: 400 });
-
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return NextResponse.json({ success: false, error: 'User not found' }, { status: 200 });
-
-    let alerts = [];
-    if (user.alerts && Array.isArray(user.alerts)) alerts = user.alerts;
-    else if (typeof user.alerts === 'string') {
-      try { alerts = JSON.parse(user.alerts); } catch (e) {}
-    }
-
-    // Mark all triggered as viewed (delete the flag)
-    const updatedAlerts = alerts.map(a => {
-      if (a.triggered) {
-        return { ...a, triggered: false };
-      }
-      return a;
-    });
-
-    await prisma.user.update({
-      where: { email },
-      data: { alerts: updatedAlerts }
-    });
-
+    const updated = readAlerts(user).map(a => (a.triggered ? { ...a, triggered: false } : a));
+    await prisma.user.update({ where: { id: user.id }, data: { alerts: updated } });
     return NextResponse.json({ success: true });
-  } catch (error) {
-    console.error(error);
+  } catch (err) {
+    console.error('[Notifications]', err);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
   }
 }

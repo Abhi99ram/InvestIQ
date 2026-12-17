@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { callAI } from '../../lib/ai-provider';
+import { rateLimit, clientIp } from '../../../lib/rateLimit';
 
 export const dynamic = 'force-dynamic';
 
@@ -112,8 +113,16 @@ ${contextSection}
 
 // ── Main Handler ──────────────────────────────────────────────────────────────
 export async function POST(request) {
+  const rl = rateLimit(`chat:${clientIp(request)}`, 30, 10 * 60 * 1000);
+  if (!rl.ok) {
+    return NextResponse.json({ reply: `⚠️ You're sending messages very quickly. Please wait ${rl.retryAfter}s and try again.` }, { status: 429 });
+  }
   try {
-    const { messages, contextData } = await request.json();
+    const body = await request.json();
+    const contextData = body.contextData;
+    // Keep the last 12 turns and cap each message so prompts (and costs) stay bounded.
+    const messages = (Array.isArray(body.messages) ? body.messages : []).slice(-12)
+      .map(m => ({ role: m.role, text: String(m.text || '').slice(0, 4000) }));
 
     // Detect if query is about specific topics to fetch relevant live data
     const lastUserMsg = messages.filter(m => m.role === 'user').pop()?.text || '';

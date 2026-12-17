@@ -22,6 +22,7 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
   const [identifier, setIdentifier] = useState(''); // Used for both signup mobile AND forgot password (email or mobile)
   const [otp, setOtp] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(false);
@@ -33,6 +34,7 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
     setConfirmPassword('');
     setOtp('');
     setNewPassword('');
+    setResetToken('');
   };
 
   async function handleLoginSignup(e) {
@@ -87,7 +89,7 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to send OTP');
-      setSuccess(`OTP sent to ${identifier}. Check your inbox.`);
+      setSuccess(`If ${identifier} is registered, a code is on its way. Check your inbox.`);
       setMode('otp');
     } catch (err) {
       setError(err.message);
@@ -105,10 +107,11 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'verify-otp', identifier, password: otp }),
+        body: JSON.stringify({ action: 'verify-otp', identifier, otp }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'OTP verification failed');
+      setResetToken(data.resetToken || '');
       setSuccess('OTP verified! Set your new password below.');
       setMode('reset');
     } catch (err) {
@@ -121,8 +124,8 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
   async function handleResetPassword(e) {
     e.preventDefault();
     setError('');
-    if (newPassword.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (newPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
       return;
     }
     setLoading(true);
@@ -130,7 +133,7 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'reset-password', identifier, password: newPassword }),
+        body: JSON.stringify({ action: 'reset-password', identifier, password: newPassword, resetToken }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to reset password');
@@ -184,12 +187,12 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
             <div className={mode === 'signup' ? 'lp-form-row' : undefined}>
               <div className="lp-field">
                 <label htmlFor="lp-password">Password</label>
-                <input id="lp-password" type="password" value={password} onChange={e => setPassword(e.target.value)} required placeholder="Min. 6 characters" minLength={6} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
+                <input id="lp-password" type="password" value={password} onChange={e => setPassword(e.target.value)} required placeholder={mode === 'signup' ? 'Min. 8 characters' : 'Your password'} minLength={mode === 'signup' ? 8 : 1} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} />
               </div>
               {mode === 'signup' && (
                 <div className="lp-field">
                   <label htmlFor="lp-confirm">Confirm Password</label>
-                  <input id="lp-confirm" type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} required placeholder="Repeat password" minLength={6} autoComplete="new-password" />
+                  <input id="lp-confirm" type="password" value={confirmPassword} onChange={e => setConfirmPassword(e.target.value)} required placeholder="Repeat password" minLength={8} autoComplete="new-password" />
                 </div>
               )}
             </div>
@@ -256,7 +259,7 @@ export default function Auth({ onLogin, mode: controlledMode, onModeChange }) {
           <form onSubmit={handleResetPassword} className="lp-form">
             <div className="lp-field">
               <label htmlFor="lp-newpass">New Password</label>
-              <input id="lp-newpass" type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} required placeholder="Min. 6 characters" autoComplete="new-password" />
+              <input id="lp-newpass" type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} required placeholder="Min. 8 characters" minLength={8} autoComplete="new-password" />
             </div>
             <button type="submit" className="lp-btn lp-btn-primary" disabled={loading}>
               {loading ? 'Updating…' : 'Update Password'}

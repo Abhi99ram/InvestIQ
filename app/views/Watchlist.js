@@ -49,7 +49,6 @@ export default function Watchlist({ onSelectStock, setNotifCount, user }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          user: user || { email: 'test@example.com', mobile: '1234567890' },
           alertDetails: { symbol: 'TEST.NS', message: 'Price crossed test threshold.' }
         })
       });
@@ -203,7 +202,6 @@ export default function Watchlist({ onSelectStock, setNotifCount, user }) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              user: user,
               alertDetails: { 
                 symbol: a.symbol, 
                 message: `Price moved ${a.direction} your target of ${a.targetPrice}. Current price: ${price.toFixed(2)}` 
@@ -268,7 +266,7 @@ export default function Watchlist({ onSelectStock, setNotifCount, user }) {
         await fetch('/api/alerts/save', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: user.email, alert })
+          body: JSON.stringify({ alert })
         });
       } catch (e) {
         console.error('Failed to save alert to DB', e);

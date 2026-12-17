@@ -1,20 +1,22 @@
 import { NextResponse } from 'next/server';
-import nodemailer from 'nodemailer';
-import { saveUser, getUserByEmail, getUserByMobile, updateUserPassword, updateUserPasswordByEmail, saveOtp, verifyOtp } from '../../../lib/cloudDB';
+import { saveUser, getUserByEmail, getUserByMobile, updateUserPasswordByEmail, upgradePasswordHash, saveOtp, verifyOtp } from '../../../lib/cloudDB';
+import {
+  verifyPassword, isHashed, setSessionCookie, clearSessionCookie, getSessionUser, publicUser,
+  createResetToken, verifyResetToken, generateOtp, isLeakedPassword,
+} from '../../../lib/auth';
+import { sendMail, escapeHtml } from '../../../lib/mailer';
+import { rateLimit, clientIp } from '../../../lib/rateLimit';
 
 export const dynamic = 'force-dynamic';
 
+const MIN_PASSWORD = 8;
+
+function tooMany(retryAfter) {
+  return NextResponse.json({ error: 'Too many attempts. Please wait and try again.' }, { status: 429, headers: { 'Retry-After': String(retryAfter) } });
+}
+
 async function sendEmailOtp(email, otp) {
   try {
-    const gmailUser = 'investiq.helpdesk@gmail.com';
-    const gmailPass = process.env.GMAIL_APP_PASSWORD && process.env.GMAIL_APP_PASSWORD !== 'YOUR_GMAIL_APP_PASSWORD_HERE'
-      ? process.env.GMAIL_APP_PASSWORD
-      : 'mhne tsvo hbfl xmdi';
-
-    const transporter = nodemailer.createTransport({
-      service: 'gmail',
-      auth: { user: gmailUser, pass: gmailPass },
-    });
 
     const emailHtml = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 450px; margin: 0 auto; padding: 25px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1e293b; line-height: 1.6;">
@@ -33,16 +35,13 @@ async function sendEmailOtp(email, otp) {
 
     const emailText = `Hello,\n\nA password reset request was initiated for your InvestIQ account. Please use the verification code below to authorize this request:\n\nVerification Code: ${otp}\n\nThis code is valid for 10 minutes. For security, do not share this code with anyone.\n\nIf you did not initiate this request, you can safely ignore this message. Your password will remain unchanged.\n\n---\nThis is an automated security message. Please do not reply directly to this email. For assistance, contact support at investiq.helpdesk@gmail.com.`;
 
-    await transporter.sendMail({
-      from: '"InvestIQ Helpdesk" <' + gmailUser + '>',
+    return await sendMail({
+      fromName: 'InvestIQ Helpdesk',
       to: email,
       subject: `InvestIQ Security Verification Code: ${otp}`,
       text: emailText,
-      html: emailHtml,
-      replyTo: 'investiq.helpdesk@gmail.com'
+      html: emailHtml
     });
-    console.log(`[OTP Email] Sent to ${email} successfully.`);
-    return true;
   } catch (error) {
     console.error('[OTP Email Error]', error.message);
     return false;
@@ -51,20 +50,11 @@ async function sendEmailOtp(email, otp) {
 
 async function sendWelcomeEmail(email, name) {
   try {
-    const gmailUser = 'investiq.helpdesk@gmail.com';
-    const gmailPass = process.env.GMAIL_APP_PASSWORD && process.env.GMAIL_APP_PASSWORD !== 'YOUR_GMAIL_APP_PASSWORD_HERE'
-      ? process.env.GMAIL_APP_PASSWORD
-      : 'mhne tsvo hbfl xmdi';
-
-    const transporter = nodemailer.createTransport({
-      service: 'gmail',
-      auth: { user: gmailUser, pass: gmailPass },
-    });
 
     const emailHtml = `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 550px; margin: 0 auto; padding: 30px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1e293b; line-height: 1.6;">
         <h2 style="color: #0f172a; font-size: 22px; font-weight: 600; margin-top: 0; margin-bottom: 16px;">Welcome to InvestIQ</h2>
-        <p style="margin-top: 0; margin-bottom: 16px;">Hello ${name},</p>
+        <p style="margin-top: 0; margin-bottom: 16px;">Hello ${escapeHtml(name)},</p>
         <p style="margin-top: 0; margin-bottom: 16px;">Thank you for registering an account on InvestIQ. We are writing to confirm that your account registration was successful and is now fully active.</p>
         <p style="margin-top: 0; margin-bottom: 16px;">Your user dashboard offers several tools to help monitor and manage your financial interests:</p>
         <ul style="margin-top: 0; margin-bottom: 24px; padding-left: 20px;">
@@ -84,69 +74,45 @@ async function sendWelcomeEmail(email, name) {
 
     const emailText = `Hello ${name},\n\nThank you for registering an account on InvestIQ. We are writing to confirm that your account registration was successful and is now fully active.\n\nYour user dashboard offers several tools to help monitor and manage your financial interests:\n- Custom Alerts: Configure customizable notifications for price updates.\n- Financial Analysis: Review key metrics and financial reports for tracked entities.\n- Personal Dashboard: Access clean, comprehensive real-time dashboard data.\n\nIf you have any questions or require support, please contact us by replying directly to this email.\n\nSincerely,\nThe InvestIQ Support Team\n\n---\nThis is a transactional message sent to confirm your registration on InvestIQ. If you did not sign up for this account, please let us know at investiq.helpdesk@gmail.com.`;
 
-    await transporter.sendMail({
-      from: '"InvestIQ Helpdesk" <' + gmailUser + '>',
+    return await sendMail({
+      fromName: 'InvestIQ Helpdesk',
       to: email,
       subject: `Welcome to InvestIQ - Your Account Details`,
       text: emailText,
-      html: emailHtml,
-      replyTo: 'investiq.helpdesk@gmail.com'
+      html: emailHtml
     });
-    return true;
   } catch (error) {
     console.error('[Welcome Email Error]', error.message);
     return false;
   }
 }
-
-async function sendSmsOtp(mobile, otp) {
-  const apiKey = process.env.FAST2SMS_API_KEY;
-  if (!apiKey) {
-    console.error('[OTP] FAST2SMS_API_KEY not set');
-    return false;
-  }
-
-  // Normalize mobile — strip country code prefix if present
-  const mobileClean = mobile.replace(/^\+91/, '').replace(/\s+/g, '').trim();
-
-  try {
-    const url = new URL('https://www.fast2sms.com/dev/bulkV2');
-    url.searchParams.set('authorization', apiKey);
-    url.searchParams.set('variables_values', otp);
-    url.searchParams.set('route', 'otp');
-    url.searchParams.set('numbers', mobileClean);
-
-    const res = await fetch(url.toString(), {
-      method: 'GET',
-      headers: { 'cache-control': 'no-cache' },
-    });
-
-    const data = await res.json();
-    console.log('[Fast2SMS OTP Response]', JSON.stringify(data));
-
-    if (data.return === true) {
-      console.log(`[OTP] Sent to ${mobileClean} successfully.`);
-      return true;
-    } else {
-      console.error('[OTP] Fast2SMS error:', data.message);
-      return false;
-    }
-  } catch (err) {
-    console.error('[OTP] Network error:', err.message);
-    return false;
-  }
+// GET /api/auth → the logged-in user (from the session cookie), or 401.
+export async function GET(request) {
+  const user = await getSessionUser(request);
+  if (!user) return NextResponse.json({ error: 'Not logged in', code: 'UNAUTHENTICATED' }, { status: 401 });
+  return NextResponse.json({ success: true, user: publicUser(user) });
 }
 
 export async function POST(request) {
   try {
-    const { action, name, email, password, mobile, identifier } = await request.json();
+    const body = await request.json().catch(() => ({}));
+    const { action, name, password, mobile, otp, resetToken } = body;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const identifier = typeof body.identifier === 'string' ? body.identifier.trim().toLowerCase() : '';
+    const ip = clientIp(request);
+
+    if (action === 'logout') {
+      return clearSessionCookie(NextResponse.json({ success: true }));
+    }
 
     if (action === 'signup') {
+      const rl = rateLimit(`signup:${ip}`, 10, 60 * 60 * 1000);
+      if (!rl.ok) return tooMany(rl.retryAfter);
       if (!name || !email || !password || !mobile) {
         return NextResponse.json({ error: 'Name, email, mobile, and password are required' }, { status: 400 });
       }
-      if (password.length < 6) {
-        return NextResponse.json({ error: 'Password must be at least 6 characters' }, { status: 400 });
+      if (password.length < MIN_PASSWORD) {
+        return NextResponse.json({ error: `Password must be at least ${MIN_PASSWORD} characters` }, { status: 400 });
       }
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return NextResponse.json({ error: 'Invalid email address' }, { status: 400 });
@@ -154,106 +120,99 @@ export async function POST(request) {
       if (!/^[0-9]{10}$/.test(mobile)) {
         return NextResponse.json({ error: 'Invalid mobile number' }, { status: 400 });
       }
-
-      // Check BOTH email and mobile
-      const existingEmail = await getUserByEmail(email);
-      if (existingEmail) {
+      if (await getUserByEmail(email)) {
         return NextResponse.json({ error: 'An account with this email already exists' }, { status: 400 });
       }
-      
-      const existingMobile = await getUserByMobile(mobile);
-      if (existingMobile) {
+      if (await getUserByMobile(mobile)) {
         return NextResponse.json({ error: 'An account with this mobile number already exists' }, { status: 400 });
       }
 
-      const newUser = {
-        id: `usr_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        name,
-        email,
-        password,
-        mobile,
-        createdAt: new Date().toISOString(),
-        alerts: [],
-      };
-
+      let created;
       try {
-        await saveUser(newUser);
-        await sendWelcomeEmail(email, name);
+        created = await saveUser({ name: String(name).slice(0, 80), email, password, mobile, alerts: [] });
       } catch (saveErr) {
         console.error('[Signup] Save failed:', saveErr.message);
         return NextResponse.json({ error: 'Failed to create account. Please try again in a moment.' }, { status: 500 });
       }
-
-      return NextResponse.json({ success: true, user: { id: newUser.id, name: newUser.name, email: newUser.email, mobile: newUser.mobile } });
+      sendWelcomeEmail(email, created.name || '').catch(() => {});
+      return setSessionCookie(NextResponse.json({ success: true, user: publicUser(created) }), created);
     }
 
     if (action === 'login') {
+      const rlIp = rateLimit(`login-ip:${ip}`, 30, 15 * 60 * 1000);
+      const rlAcct = rateLimit(`login-acct:${email}`, 8, 15 * 60 * 1000);
+      if (!rlIp.ok) return tooMany(rlIp.retryAfter);
+      if (!rlAcct.ok) return tooMany(rlAcct.retryAfter);
+
       const user = await getUserByEmail(email);
-      if (!user || user.password !== password) {
+      if (!user || !verifyPassword(password, user.password)) {
         return NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
       }
-      return NextResponse.json({ success: true, user: { id: user.id, name: user.name, email: user.email, mobile: user.mobile } });
+      if (isLeakedPassword(password)) {
+        return NextResponse.json({ error: 'This password was exposed publicly and has been blocked. Please use "Forgot password" to set a new one.', code: 'PASSWORD_RESET_REQUIRED' }, { status: 403 });
+      }
+      let current = user;
+      if (!isHashed(user.password)) {
+        // One-time migration of a legacy plaintext password to a scrypt hash.
+        current = await upgradePasswordHash(user.id, password).catch(() => user);
+      }
+      return setSessionCookie(NextResponse.json({ success: true, user: publicUser(current) }), current);
     }
 
     if (action === 'send-otp') {
-      if (!identifier) return NextResponse.json({ error: 'Identifier required' }, { status: 400 });
-
-      if (!identifier.includes('@')) {
+      const rl = rateLimit(`otp-send:${ip}`, 10, 60 * 60 * 1000);
+      if (!rl.ok) return tooMany(rl.retryAfter);
+      if (!identifier || !identifier.includes('@')) {
         return NextResponse.json({ error: 'Please enter a valid email address' }, { status: 400 });
       }
 
-      const isEmail = true;
-      let user = await getUserByEmail(identifier);
+      // Same response whether or not the account exists, so emails can't be enumerated.
+      const generic = NextResponse.json({ success: true, message: 'If an account exists for this email, a code has been sent.' });
+      const user = await getUserByEmail(identifier);
+      if (!user) return generic;
 
-      if (!user) {
-        return NextResponse.json({ error: 'No account found with this email' }, { status: 404 });
+      const code = generateOtp();
+      const saved = await saveOtp(identifier, code);
+      if (!saved.ok && saved.reason === 'TOO_SOON') {
+        return NextResponse.json({ error: 'A code was sent recently. Please wait a minute before requesting another.' }, { status: 429 });
       }
-
-      // Generate 6-digit OTP
-      const otp = Math.floor(100000 + Math.random() * 900000).toString();
-
-      // Store OTP securely in Prisma database
-      await saveOtp(identifier, otp, isEmail);
-
-      const sent = await sendEmailOtp(identifier, otp);
-
+      const sent = await sendEmailOtp(identifier, code);
       if (!sent) {
-        console.log(`[OTP FALLBACK] To: ${identifier} | OTP: ${otp}`);
-        return NextResponse.json({ error: 'Failed to send OTP. Please try again.' }, { status: 500 });
+        return NextResponse.json({ error: 'We could not send the email right now. Please try again later.' }, { status: 503 });
       }
-
-      return NextResponse.json({ success: true, message: `OTP sent successfully` });
+      return generic;
     }
 
     if (action === 'verify-otp') {
-      if (!identifier || !password) {
-        return NextResponse.json({ error: 'Identifier and OTP required' }, { status: 400 });
+      const rl = rateLimit(`otp-verify:${ip}`, 20, 15 * 60 * 1000);
+      if (!rl.ok) return tooMany(rl.retryAfter);
+      const code = otp ?? password; // older clients sent the code in `password`
+      if (!identifier || !code) {
+        return NextResponse.json({ error: 'Email and code required' }, { status: 400 });
       }
-      
-      const isEmail = true;
-      const isValid = await verifyOtp(identifier, password, isEmail);
-      
-      if (!isValid) {
-        return NextResponse.json({ error: 'Invalid or expired OTP. Please try again.' }, { status: 400 });
+      const result = await verifyOtp(identifier, String(code).trim());
+      if (!result.ok) {
+        const msg = result.locked ? 'Too many wrong codes. Please request a new one.' : 'Invalid or expired code. Please try again.';
+        return NextResponse.json({ error: msg }, { status: 400 });
       }
-
-      // OTP verified
-      return NextResponse.json({ success: true, message: 'OTP verified' });
+      return NextResponse.json({ success: true, message: 'Code verified', resetToken: createResetToken(result.user) });
     }
 
     if (action === 'reset-password') {
-      if (!identifier || !password) {
-        return NextResponse.json({ error: 'Identifier and new password required' }, { status: 400 });
+      if (!identifier || !password || !resetToken) {
+        return NextResponse.json({ error: 'Please verify the emailed code first.' }, { status: 400 });
       }
-      
+      if (password.length < MIN_PASSWORD) {
+        return NextResponse.json({ error: `Password must be at least ${MIN_PASSWORD} characters` }, { status: 400 });
+      }
+      if (isLeakedPassword(password)) {
+        return NextResponse.json({ error: 'That password is publicly known. Please choose a different one.' }, { status: 400 });
+      }
       const user = await getUserByEmail(identifier);
-      
-      if (!user) {
-        return NextResponse.json({ error: 'No account found' }, { status: 404 });
+      if (!user || !verifyResetToken(resetToken, user)) {
+        return NextResponse.json({ error: 'This reset link has expired. Please request a new code.' }, { status: 400 });
       }
-
       await updateUserPasswordByEmail(identifier, password);
-
       return NextResponse.json({ success: true, message: 'Password reset successfully' });
     }
 

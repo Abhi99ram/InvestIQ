@@ -39,7 +39,7 @@ export default function Admin() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          user: user,
+          targetEmail: user.email,
           alertDetails: { symbol: 'ADMIN.TEST', message: 'Admin triggered a manual test alert.' }
         })
       });

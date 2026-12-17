@@ -6,7 +6,7 @@ import { NextResponse } from 'next/server';
  */
 const SW_PURGE = '"executionContexts"';
 
-export function middleware(request) {
+export function proxy(request) {
   const { pathname } = request.nextUrl;
 
   // Legacy service worker URL — return self-destruct script (no fetch handler)
