@@ -31,15 +31,21 @@ export async function GET(request) {
   if (!rateLimit('cron-evaluate', 4, 60 * 60 * 1000).ok) return NextResponse.json({ error: 'Already ran recently' }, { status: 429 });
   const started = Date.now();
 
-  const logged = await mapLimit(UNIVERSE, 6, async (symbol) => {
+  const scoreOne = async (symbol) => {
     try {
       const inputs = await loadAnalysisInputs(symbol);
       const analysis = await generateTriLayerAnalysis(symbol, inputs, { narrative: false });
-      return (await logSignal(analysis, { source: 'universe' })) ? 1 : 0;
+      return (await logSignal(analysis, { source: 'universe' })) ? null : symbol;
     } catch {
-      return 0;
+      return symbol;
     }
-  });
+  };
+  // Yahoo throttles bursts from one server, so run a few at a time and retry failures once.
+  let failed = (await mapLimit(UNIVERSE, 4, scoreOne)).filter(Boolean);
+  if (failed.length) {
+    await new Promise(r => setTimeout(r, 1500));
+    failed = (await mapLimit(failed, 2, scoreOne)).filter(Boolean);
+  }
 
   let evaluation = null;
   try {
@@ -50,8 +56,9 @@ export async function GET(request) {
 
   return NextResponse.json({
     success: true,
-    logged: logged.reduce((a, b) => a + b, 0),
+    logged: UNIVERSE.length - failed.length,
     universe: UNIVERSE.length,
+    failed,
     evaluation,
     ms: Date.now() - started,
   });
