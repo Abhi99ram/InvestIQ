@@ -160,6 +160,20 @@ export default function AnalysisReport({ analysis, symbol }) {
             </ul>
           ) : null}
           <Insight>{n.summary}</Insight>
+          {n.geoEvents?.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <div style={{ fontSize: '0.8rem', color: MUTED, textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 6 }}>
+                World events in the news{isNum(n.geoStress) ? ` · stress ${Math.round(n.geoStress * 100)}/100` : ''}
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 0, listStyle: 'none', display: 'grid', gap: 6 }}>
+                {n.geoEvents.slice(0, 4).map((e, i) => (
+                  <li key={i} style={{ fontSize: '0.88rem', lineHeight: 1.5, color: MUTED }}>
+                    <span style={{ fontWeight: 700 }}>{e.typeLabel || e.type}</span> — {e.link ? <a href={e.link} target="_blank" rel="noopener noreferrer" style={{ color: MUTED }}>{e.title}</a> : e.title}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </Card>
       )}
 
