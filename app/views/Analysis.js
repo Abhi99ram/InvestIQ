@@ -5,6 +5,7 @@ import { formatPrice, formatPriceFromQuote, resolveCurrency } from '../../lib/ma
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, ReferenceLine, Label } from 'recharts';
 import NewsFeed from '../components/NewsFeed';
 import AnalysisReport from '../components/AnalysisReport';
+import BacktestPanel from '../components/BacktestPanel';
 
 // ── Markdown-like renderer for chatbot messages ───────────────────────────────
 function renderMarkdown(text) {
@@ -320,6 +321,7 @@ export default function Analysis({ selectedSymbol, onSelectStock }) {
           </div>
 
           {triLayer && <AnalysisReport analysis={triLayer} symbol={symbol} />}
+          {triLayer && <BacktestPanel key={symbol} symbol={symbol} />}
 
           <div className="card" style={{ marginBottom: 20 }}>
             <div className="card-header">

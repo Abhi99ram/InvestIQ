@@ -22,10 +22,11 @@ const Admin = dynamic(() => import('./views/Admin'), { ssr: false, loading: () =
 const MyAccount = dynamic(() => import('./views/MyAccount'), { ssr: false, loading: () => <LoadingPlaceholder /> });
 const Support = dynamic(() => import('./views/Support'), { ssr: false, loading: () => <LoadingPlaceholder /> });
 const Simulator = dynamic(() => import('./views/Simulator'), { ssr: false, loading: () => <LoadingPlaceholder /> });
+const TrackRecord = dynamic(() => import('./views/TrackRecord'), { ssr: false, loading: () => <LoadingPlaceholder /> });
 const Landing = dynamic(() => import('./views/Landing'), { ssr: false, loading: () => <LoadingPlaceholder /> });
 
 
-import { LayoutDashboard, Factory, Building2, Star, LineChart, Newspaper, Calculator, UserIcon, Headphones } from 'lucide-react';
+import { LayoutDashboard, Factory, Building2, Star, LineChart, Newspaper, Calculator, UserIcon, Headphones, Trophy } from 'lucide-react';
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard size={20} /> },
@@ -33,6 +34,7 @@ const NAV_ITEMS = [
   { id: 'companies', label: 'Companies', icon: <Building2 size={20} /> },
   { id: 'watchlist', label: 'Watchlist & Alerts', icon: <Star size={20} /> },
   { id: 'analysis', label: 'Analysis', icon: <LineChart size={20} /> },
+  { id: 'trackrecord', label: 'Track Record', icon: <Trophy size={20} /> },
   { id: 'news', label: 'News & Updates', icon: <Newspaper size={20} /> },
   { id: 'simulator', label: 'Simulator & Risk', icon: <Calculator size={20} /> },
   { id: 'account', label: 'My Account', icon: <UserIcon size={20} /> },
@@ -232,6 +234,7 @@ export default function Home() {
       case 'simulator': return <Simulator />;
       case 'account': return <MyAccount user={user} onUpdateUser={handleUpdateUser} onLogout={handleLogout} />;
       case 'support': return <Support />;
+      case 'trackrecord': return <TrackRecord onSelectStock={(sym) => { setSelectedSymbol(sym); changePage('analysis'); }} />;
       default: return <Dashboard onSelectStock={selectStock} onSelectSector={viewSector} />;
     }
   };

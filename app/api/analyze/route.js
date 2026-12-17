@@ -1,7 +1,8 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { generateTriLayerAnalysis } from '../../../lib/engine/confluence';
 import { loadAnalysisInputs } from '../../../lib/engine/data';
 import { rateLimit, clientIp } from '../../../lib/rateLimit';
+import { logSignal } from '../../../lib/trackRecord';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
@@ -33,6 +34,8 @@ export async function GET(request) {
       return NextResponse.json({ error: `No market data found for ${symbol}` }, { status: 404 });
     }
     const analysis = await generateTriLayerAnalysis(symbol, inputs, { narrative: true, news });
+    // Record the signal for the public track record without delaying the response.
+    after(() => logSignal(analysis, { source: 'user' }));
     return NextResponse.json(analysis);
   } catch (err) {
     console.error('[Analyze]', symbol, err.message);
