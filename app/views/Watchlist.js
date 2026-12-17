@@ -133,7 +133,7 @@ export default function Watchlist({ onSelectStock, setNotifCount, user }) {
         if ('Notification' in window && Notification.permission === 'granted') {
           data.alerts.forEach(alert => {
             new Notification(`🚀 HIGH CONVICTION: ${alert.symbol}`, { 
-              body: `Sentinel 24/7 generated a ${alert.confidence}% confidence signal.` 
+              body: alert.message || `Model score ${alert.confidence}/100 — open Analysis for the full picture.` 
             });
           });
         }

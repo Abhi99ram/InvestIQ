@@ -4,6 +4,7 @@ import { SMA, RSI, MACD, BollingerBands, generateInsights } from '../../lib/indi
 import { formatPrice, formatPriceFromQuote, resolveCurrency } from '../../lib/market';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, ReferenceLine, Label } from 'recharts';
 import NewsFeed from '../components/NewsFeed';
+import AnalysisReport from '../components/AnalysisReport';
 
 // ── Markdown-like renderer for chatbot messages ───────────────────────────────
 function renderMarkdown(text) {
@@ -99,38 +100,6 @@ const CHAT_SUGGESTIONS = [
   '⚪ Silver MCX price analysis',
 ];
 
-// ── AnalysisCard: compact card with key metrics + 1-2 line insight ────────────
-function AnalysisCard({ icon, title, isBullish, badgeLabel, trigger, metrics }) {
-  const borderColor = isBullish ? '#b6f24a' : badgeLabel?.includes('Cautious') || badgeLabel?.includes('Oversold') ? '#f59e0b' : '#fb7185';
-  const badge = badgeLabel || (isBullish ? '▲ Bullish' : '▼ Bearish');
-  const badgeColor = isBullish ? '#b6f24a' : badge.includes('Cautious') || badge.includes('Oversold') ? '#f59e0b' : '#fb7185';
-  return (
-    <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border-color)', borderLeft: `6px solid ${borderColor}`, borderRadius: 16, padding: '24px 30px' }}>
-      {/* Title + badge */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-        <span style={{ fontSize: '1.4rem' }}>{icon}</span>
-        <span style={{ fontWeight: 800, fontSize: '1.3rem', color: '#f4f6ff' }}>{title}</span>
-        <span style={{ padding: '4px 12px', borderRadius: 20, fontSize: '0.85rem', fontWeight: 700, background: `${badgeColor}22`, color: badgeColor, border: `1px solid ${badgeColor}44` }}>
-          {badge}
-        </span>
-      </div>
-      {/* Key metrics row */}
-      <div style={{ display: 'flex', gap: 24, flexWrap: 'wrap', marginBottom: 16 }}>
-        {metrics.map(m => (
-          <div key={m.label}>
-            <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginBottom: 2 }}>{m.label}</div>
-            <div style={{ fontSize: '1.25rem', fontWeight: 700, color: m.color, fontFamily: 'monospace' }}>{m.value}</div>
-          </div>
-        ))}
-      </div>
-      {/* 1-2 line insight */}
-      <div style={{ fontSize: '1rem', color: '#8a93b2', lineHeight: 1.6, borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: 12 }}>
-        {trigger}
-      </div>
-    </div>
-  );
-}
-
 export default function Analysis({ selectedSymbol, onSelectStock }) {
   const [symbol, setSymbol] = useState(selectedSymbol || '');
   const [inputSym, setInputSym] = useState('');
@@ -140,6 +109,7 @@ export default function Analysis({ selectedSymbol, onSelectStock }) {
   const [loading, setLoading] = useState(false);
   const [quote, setQuote] = useState(null);
   const [triLayer, setTriLayer] = useState(null);
+  const [analysisError, setAnalysisError] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [showSearch, setShowSearch] = useState(false);
   const [chatHistory, setChatHistory] = useState([{
@@ -181,7 +151,8 @@ export default function Analysis({ selectedSymbol, onSelectStock }) {
       const currency = resolveCurrency(sym, q?.currency || histData.currency);
       setHistory(quotes);
       setQuote(q ? { ...q, currency } : null);
-      if (!analyzeData.error) setTriLayer(analyzeData);
+      if (!analyzeData.error && analyzeData.layers) { setTriLayer(analyzeData); setAnalysisError(''); }
+      else { setTriLayer(null); setAnalysisError(analyzeData.error || 'Analysis unavailable for this symbol.'); }
 
       const closes = quotes.map(q => q.close).filter(Boolean);
       const livePrice = q?.price ?? closes[closes.length - 1];
@@ -327,15 +298,19 @@ export default function Analysis({ selectedSymbol, onSelectStock }) {
 
       {loading && <div style={{ display: 'flex', justifyContent: 'center', padding: 60 }}><div className="spinner"></div></div>}
 
-      {symbol && !loading && insights.length > 0 && (
+      {symbol && !loading && !triLayer && analysisError && (
+        <div className="card" style={{ marginBottom: 20, color: 'var(--loss)' }}>⚠️ {analysisError}</div>
+      )}
+
+      {symbol && !loading && (insights.length > 0 || triLayer) && (
         <div className="fade-in" style={{ position: 'relative', zIndex: 1 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
             <h2 style={{ margin: 0 }}>Analysis for <span style={{ color: 'var(--accent-cyan)' }}>{symbol}</span></h2>
             {triLayer && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                 <div style={{ textAlign: 'right' }}>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Conviction Score</div>
-                  <strong style={{ fontSize: '1.2rem', color: triLayer.isHighConviction ? 'var(--gain)' : 'var(--text-primary)' }}>{triLayer.confidenceScore}%</strong>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }} title="Ranks how well current data lines up. Not a probability of profit.">Model Score</div>
+                  <strong style={{ fontSize: '1.2rem', color: triLayer.isHighConviction ? 'var(--gain)' : 'var(--text-primary)' }}>{triLayer.confidenceScore}/100</strong>
                 </div>
                 <div className={`tag ${triLayer.isHighConviction ? 'tag-gain' : triLayer.confidenceScore < 40 ? 'tag-loss' : 'tag-neutral'}`} style={{ fontSize: '1.1rem', padding: '8px 16px' }}>
                   {triLayer.signal}
@@ -344,65 +319,7 @@ export default function Analysis({ selectedSymbol, onSelectStock }) {
             )}
           </div>
 
-          {/* Tri-Layer Engine Output — Premium Cards */}
-          {triLayer && (() => {
-            const cur = triLayer.currency || 'INR';
-            const f = triLayer.layers.fundamental;
-            const t = triLayer.layers.technical;
-            return (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16, marginBottom: 20 }}>
-
-              {/* FUNDAMENTAL */}
-              <AnalysisCard
-                icon="1️⃣"
-                title="Fundamental Analysis"
-                isBullish={f.isBullish}
-                badgeLabel={f.verdict === 'Overvalued' ? '▼ Overvalued' : f.isBullish ? '▲ Bullish' : '▼ Bearish'}
-                trigger={f.trigger}
-                metrics={[
-                  { label: 'Intrinsic Value', value: f.intrinsicValue ? formatPrice(f.intrinsicValue, cur, { symbol }) : 'N/A', color: f.isUndervalued ? 'var(--gain)' : 'var(--text-primary)' },
-                  { label: 'Premium / Discount', value: f.premiumDiscount != null ? `${f.premiumDiscount > 0 ? '+' : ''}${f.premiumDiscount.toFixed(1)}%` : 'N/A', color: f.premiumDiscount > 15 ? 'var(--loss)' : f.premiumDiscount < 0 ? 'var(--gain)' : 'var(--text-primary)' },
-                  { label: 'Margin of Safety', value: f.intrinsicValue ? `${Math.max(0, f.marginOfSafety).toFixed(1)}%` : 'N/A', color: f.marginOfSafety > 10 ? 'var(--gain)' : f.marginOfSafety <= 0 ? 'var(--loss)' : 'var(--text-primary)' },
-                  { label: 'Debt / Equity', value: f.debtToEquity != null ? `${f.debtToEquity.toFixed(2)}x` : 'N/A', color: f.debtToEquity != null && f.debtToEquity < 1.5 ? 'var(--gain)' : 'var(--loss)' },
-                  { label: 'FCF Yield', value: f.fcfYield != null ? `${f.fcfYield.toFixed(2)}%` : 'N/A', color: f.fcfYield > 3 ? 'var(--gain)' : 'var(--text-primary)' },
-                ]}
-              />
-
-              {/* TECHNICAL */}
-              <AnalysisCard
-                icon="2️⃣"
-                title="Technical Analysis"
-                isBullish={t.isBullish}
-                badgeLabel={t.verdict || (t.isBullish ? '▲ Bullish' : '▼ Bearish')}
-                trigger={t.trigger}
-                metrics={[
-                  { label: 'RSI (14)', value: triLayer.layers.technical.rsi14?.toFixed(1) || 'N/A', color: triLayer.layers.technical.rsi14 > 70 ? 'var(--loss)' : triLayer.layers.technical.rsi14 < 30 ? 'var(--gain)' : 'var(--gain)' },
-                  { label: '200 EMA', value: triLayer.layers.technical.ema200 != null ? formatPrice(triLayer.layers.technical.ema200, cur, { symbol }) : 'N/A', color: triLayer.layers.technical.currentPrice > triLayer.layers.technical.ema200 ? 'var(--gain)' : 'var(--loss)' },
-                  { label: '50 EMA', value: triLayer.layers.technical.ema50 != null ? formatPrice(triLayer.layers.technical.ema50, cur, { symbol }) : 'N/A', color: triLayer.layers.technical.ema50 > triLayer.layers.technical.ema200 ? 'var(--gain)' : 'var(--loss)' },
-                  { label: 'MACD', value: triLayer.layers.technical.macd?.isBullish ? '▲ Bullish' : '▼ Bearish', color: triLayer.layers.technical.macd?.isBullish ? 'var(--gain)' : 'var(--loss)' },
-                  { label: 'Volume', value: triLayer.layers.technical.volumeConfirmed ? '✅ Confirmed' : '⚠️ Weak', color: triLayer.layers.technical.volumeConfirmed ? 'var(--gain)' : 'var(--text-muted)' },
-                  { label: 'Signals', value: `${triLayer.layers.technical.bullishCount || 0}/5 Bullish`, color: (triLayer.layers.technical.bullishCount || 0) >= 3 ? 'var(--gain)' : 'var(--loss)' },
-                ]}
-              />
-
-              {/* MACRO */}
-              <AnalysisCard
-                icon="3️⃣"
-                title="Macro Overlay"
-                isBullish={triLayer.layers.macro.isBullish}
-                trigger={triLayer.layers.macro.catalyst}
-                metrics={[
-                  { label: 'Market Verdict', value: triLayer.layers.macro.isBullish ? 'Favorable' : 'Unfavorable', color: triLayer.layers.macro.isBullish ? 'var(--gain)' : 'var(--loss)' },
-                  ...(triLayer.targetEntry && triLayer.targetExit ? [
-                    { label: 'Target Entry', value: triLayer.targetEntryFormatted || formatPrice(triLayer.targetEntry, cur, { symbol }), color: 'var(--accent-cyan)' },
-                    { label: 'Target Exit', value: triLayer.targetExitFormatted || formatPrice(triLayer.targetExit, cur, { symbol }), color: 'var(--gain)' },
-                  ] : []),
-                ]}
-              />
-
-            </div>
-            );
-          })()}
+          {triLayer && <AnalysisReport analysis={triLayer} symbol={symbol} />}
 
           <div className="card" style={{ marginBottom: 20 }}>
             <div className="card-header">

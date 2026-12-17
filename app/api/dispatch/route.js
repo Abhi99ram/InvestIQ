@@ -1,60 +1,38 @@
 import { NextResponse } from 'next/server';
-import YahooFinance from 'yahoo-finance2';
 import { generateTriLayerAnalysis } from '../../../lib/engine/confluence';
+import { loadAnalysisInputs } from '../../../lib/engine/data';
 import { dispatchNotifications } from '../../../lib/engine/dispatch';
+import { rateLimit, clientIp } from '../../../lib/rateLimit';
 
-const yahooFinance = new YahooFinance();
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
+const MAX_SYMBOLS = 15;
+
+// Watchlist scanner: runs the same engine as the Analysis page (without the AI narrative)
+// and reports symbols that currently rate HIGH CONVICTION BUY.
 export async function POST(request) {
+  const rl = rateLimit(`dispatch:${clientIp(request)}`, 12, 10 * 60 * 1000);
+  if (!rl.ok) return NextResponse.json({ success: true, alerts: [], throttled: true });
+
   try {
     const { symbols } = await request.json();
-    if (!symbols || !Array.isArray(symbols)) {
-      return NextResponse.json({ error: 'symbols array required' }, { status: 400 });
-    }
+    if (!Array.isArray(symbols)) return NextResponse.json({ error: 'symbols array required' }, { status: 400 });
 
-    const dispatchedAlerts = [];
-
-    // Process all symbols sequentially to avoid rate limits
-    for (const symbol of symbols) {
+    const list = [...new Set(symbols.map(s => String(s).trim().toUpperCase()).filter(Boolean))].slice(0, MAX_SYMBOLS);
+    const alerts = [];
+    for (const symbol of list) {
       try {
-        const quoteSummary = await yahooFinance.quoteSummary(symbol, { 
-          modules: ['financialData', 'defaultKeyStatistics', 'summaryProfile'] 
-        }).catch(() => ({}));
-        
-        const financialData = {
-          currentPrice: quoteSummary.financialData?.currentPrice,
-          freeCashflow: quoteSummary.financialData?.freeCashflow,
-          totalDebt: quoteSummary.financialData?.totalDebt,
-          totalStockholderEquity: quoteSummary.defaultKeyStatistics?.sharesOutstanding * (quoteSummary.financialData?.currentPrice || 1),
-          sharesOutstanding: quoteSummary.defaultKeyStatistics?.sharesOutstanding,
-          revenueGrowth: quoteSummary.financialData?.revenueGrowth,
-          sector: quoteSummary.summaryProfile?.sector
-        };
-
-        const queryOptions = { period1: new Date(Date.now() - 365 * 2 * 24 * 60 * 60 * 1000), interval: '1d' };
-        const history = await yahooFinance.chart(symbol, queryOptions).then(res => res.quotes || []).catch(() => []);
-        const priceData = history.map(h => h.close).filter(Boolean);
-        const volumeData = history.map(h => h.volume).filter(Boolean);
-
-        const analysis = await generateTriLayerAnalysis(symbol, priceData, volumeData, financialData);
-        
-        // Check if High Conviction and Dispatch
-        const dispatchResult = await dispatchNotifications(analysis);
-        
-        if (dispatchResult.dispatched) {
-          dispatchedAlerts.push({
-            symbol,
-            confidence: analysis.confidenceScore,
-            ...dispatchResult
-          });
-        }
+        const inputs = await loadAnalysisInputs(symbol);
+        const analysis = await generateTriLayerAnalysis(symbol, inputs, { narrative: false });
+        const result = await dispatchNotifications(analysis);
+        if (result.dispatched) alerts.push({ symbol, confidence: analysis.confidenceScore, signal: analysis.signal, ...result });
       } catch (err) {
-        console.error(`Error analyzing ${symbol} for dispatch:`, err);
+        console.error(`[Dispatch] ${symbol}:`, err.message);
       }
     }
-
-    return NextResponse.json({ success: true, alerts: dispatchedAlerts });
-  } catch (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ success: true, alerts, scanned: list.length });
+  } catch (err) {
+    return NextResponse.json({ error: 'Scan failed' }, { status: 500 });
   }
 }

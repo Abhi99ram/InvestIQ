@@ -188,6 +188,8 @@ function isMarketRelevant(item) {
 }
 
 // ── SOURCES: Market-only, authoritative — 55+ feeds ─────────────────────────
+// Publishers whose own RSS is dead or blocks servers (Reuters closed its feeds in 2020;
+// Moneycontrol and NDTV Profit return 403) are read through Google News site: searches.
 const FEEDS = {
   // Regulatory / Government (India)
   rbi:            'https://www.rbi.org.in/Scripts/RSS.aspx',
@@ -200,12 +202,12 @@ const FEEDS = {
   etCompanies:    'https://economictimes.indiatimes.com/companies/rssfeeds/2143429.cms',
   etWealth:       'https://economictimes.indiatimes.com/wealth/rssfeeds/837555174.cms',
   etSensex:       'https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms',
-  moneycontrol:   'https://www.moneycontrol.com/rss/MCtopnews.xml',
-  mcMarkets:      'https://www.moneycontrol.com/rss/marketreports.xml',
-  mcEconomy:      'https://www.moneycontrol.com/rss/economy.xml',
-  mcIPO:          'https://www.moneycontrol.com/rss/ipo.xml',
-  mcMF:           'https://www.moneycontrol.com/rss/mutual_funds.xml',
-  mcCommodity:    'https://www.moneycontrol.com/rss/latestnews.xml',
+  moneycontrol:   'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20news%20when%3A2d&hl=en-IN&gl=IN&ceid=IN:en',
+  mcMarkets:      'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20markets%20when%3A2d&hl=en-IN&gl=IN&ceid=IN:en',
+  mcEconomy:      'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20economy%20when%3A3d&hl=en-IN&gl=IN&ceid=IN:en',
+  mcIPO:          'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20IPO%20when%3A7d&hl=en-IN&gl=IN&ceid=IN:en',
+  mcMF:           'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20mutual%20funds%20when%3A7d&hl=en-IN&gl=IN&ceid=IN:en',
+  mcCommodity:    'https://news.google.com/rss/search?q=site%3Amoneycontrol.com%20commodities%20gold%20crude%20when%3A3d&hl=en-IN&gl=IN&ceid=IN:en',
   ndtvProfit:     'https://feeds.feedburner.com/ndtvprofit-latest',
   livemint:       'https://www.livemint.com/rss/markets',
   mintEconomy:    'https://www.livemint.com/rss/economy',
@@ -222,13 +224,13 @@ const FEEDS = {
   financialExpr:  'https://www.financialexpress.com/market/feed/',
   feEconomy:      'https://www.financialexpress.com/economy/feed/',
   feInvest:       'https://www.financialexpress.com/investing/feed/',
-  bqPrime:        'https://www.bqprime.com/rss/home',
-  bqMarkets:      'https://www.bqprime.com/rss/markets',
+  bqPrime:        'https://news.google.com/rss/search?q=site%3Andtvprofit.com%20when%3A2d&hl=en-IN&gl=IN&ceid=IN:en',
+  bqMarkets:      'https://news.google.com/rss/search?q=site%3Andtvprofit.com%20markets%20when%3A2d&hl=en-IN&gl=IN&ceid=IN:en',
   // US / Global
-  reuters:        'https://feeds.reuters.com/reuters/businessNews',
-  reutersCompany: 'https://feeds.reuters.com/reuters/companyNews',
-  reutersMoney:   'https://feeds.reuters.com/news/wealth',
-  reutersTech:    'https://feeds.reuters.com/reuters/technologyNews',
+  reuters:        'https://news.google.com/rss/search?q=site%3Areuters.com%20business%20when%3A2d&hl=en-US&gl=US&ceid=US:en',
+  reutersCompany: 'https://news.google.com/rss/search?q=site%3Areuters.com%20companies%20when%3A2d&hl=en-US&gl=US&ceid=US:en',
+  reutersMoney:   'https://news.google.com/rss/search?q=site%3Areuters.com%20markets%20when%3A2d&hl=en-US&gl=US&ceid=US:en',
+  reutersTech:    'https://news.google.com/rss/search?q=site%3Areuters.com%20technology%20when%3A3d&hl=en-US&gl=US&ceid=US:en',
   cnbc:           'https://www.cnbc.com/id/100003114/device/rss/rss.html',
   cnbcEarnings:   'https://www.cnbc.com/id/15839069/device/rss/rss.html',
   cnbcWorld:      'https://www.cnbc.com/id/100727362/device/rss/rss.html',

@@ -5,10 +5,9 @@ import { rateLimit, clientIp } from '../../../lib/rateLimit';
 export const dynamic = 'force-dynamic';
 
 // ── Fetch live market data to ground the AI ──────────────────────────────────
-async function fetchLiveMarketSnapshot() {
+async function fetchLiveMarketSnapshot(baseUrl) {
   try {
     const symbols = ['^NSEI', '^BSESN', '^NSEBANK', 'GC=F', 'SI=F', 'USDINR=X', 'CL=F', '^GSPC', '^IXIC'].join(',');
-    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || 'https://investiq-green.vercel.app';
     const res = await fetch(`${baseUrl}/api/quote?symbols=${encodeURIComponent(symbols)}`, {
       headers: { 'Content-Type': 'application/json' },
     });
@@ -17,9 +16,8 @@ async function fetchLiveMarketSnapshot() {
   } catch { return null; }
 }
 
-async function fetchLatestNews(query = '') {
+async function fetchLatestNews(baseUrl, query = '') {
   try {
-    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL || 'https://investiq-green.vercel.app';
     const url = query
       ? `${baseUrl}/api/news?q=${encodeURIComponent(query)}`
       : `${baseUrl}/api/news?region=IN`;
@@ -108,7 +106,10 @@ ${contextSection}
 - Always clarify: "This is for educational purposes. Please consult a SEBI-registered advisor before investing."
 - If asked non-financial questions, acknowledge briefly and redirect to finance.
 - Give confidence levels (e.g., "High conviction", "Moderate confidence") when making predictions.
-- When you don't have real-time data for a specific stock, say so clearly and use last known context.`;
+- When you don't have real-time data for a specific stock, say so clearly and use last known context.
+- NEVER invent prices, levels, statistics or news. Only quote numbers that appear in the live data, the analysis context or the headlines above; otherwise say the figure is not available.
+- The analysis score is a ranking of how well current data lines up, not a probability of profit. Never promise or imply guaranteed returns.
+- Always mention the main risk alongside any opportunity.`;
 }
 
 // ── Main Handler ──────────────────────────────────────────────────────────────
@@ -118,6 +119,7 @@ export async function POST(request) {
     return NextResponse.json({ reply: `⚠️ You're sending messages very quickly. Please wait ${rl.retryAfter}s and try again.` }, { status: 429 });
   }
   try {
+    const { origin } = new URL(request.url);
     const body = await request.json();
     const contextData = body.contextData;
     // Keep the last 12 turns and cap each message so prompts (and costs) stay bounded.
@@ -133,8 +135,8 @@ export async function POST(request) {
 
     // Always fetch latest news so Sentinel AI has real-time awareness and isn't guessing
     const [liveData, recentNews] = await Promise.all([
-      fetchLiveMarketSnapshot(),
-      fetchLatestNews(queryTerm)
+      fetchLiveMarketSnapshot(origin),
+      fetchLatestNews(origin, queryTerm)
     ]);
 
     // Add news context if available

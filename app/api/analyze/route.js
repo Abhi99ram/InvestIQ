@@ -1,76 +1,41 @@
 import { NextResponse } from 'next/server';
-import YahooFinance from 'yahoo-finance2';
 import { generateTriLayerAnalysis } from '../../../lib/engine/confluence';
-import { resolveCurrency } from '../../../lib/market';
+import { loadAnalysisInputs } from '../../../lib/engine/data';
+import { rateLimit, clientIp } from '../../../lib/rateLimit';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
-const yahooFinance = new YahooFinance();
+const SYMBOL_RE = /^[A-Z0-9^.=\-&]{1,24}$/;
+
+async function fetchHeadlines(origin, symbol) {
+  try {
+    const res = await fetch(`${origin}/api/news?symbol=${encodeURIComponent(symbol)}`, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.news || []).slice(0, 12);
+  } catch {
+    return [];
+  }
+}
 
 export async function GET(request) {
-  const { searchParams } = new URL(request.url);
-  const symbol = searchParams.get('symbol');
+  const { searchParams, origin } = new URL(request.url);
+  const symbol = (searchParams.get('symbol') || '').trim().toUpperCase();
+  if (!symbol || !SYMBOL_RE.test(symbol)) return NextResponse.json({ error: 'A valid symbol is required' }, { status: 400 });
 
-  if (!symbol) return NextResponse.json({ error: 'symbol required' }, { status: 400 });
+  const rl = rateLimit(`analyze:${clientIp(request)}`, 40, 10 * 60 * 1000);
+  if (!rl.ok) return NextResponse.json({ error: `Too many analyses. Try again in ${rl.retryAfter}s.` }, { status: 429 });
 
   try {
-    // ── 1. Fetch all fundamental modules in parallel ───────────────────────
-    const [quoteSummary, quoteData] = await Promise.all([
-      yahooFinance.quoteSummary(symbol, {
-        modules: ['financialData', 'defaultKeyStatistics', 'summaryProfile', 'price']
-      }).catch(() => ({})),
-      yahooFinance.quote(symbol).catch(() => null),
-    ]);
-
-    // ── 2. Build enriched financialData object ────────────────────────────
-    const fd     = quoteSummary.financialData || {};
-    const dks    = quoteSummary.defaultKeyStatistics || {};
-    const prof   = quoteSummary.summaryProfile || {};
-    const pr     = quoteSummary.price || {};
-
-    const currentPrice  = fd.currentPrice || quoteData?.regularMarketPrice;
-    const sharesOut     = dks.sharesOutstanding;
-    const marketCap     = pr.marketCap || (currentPrice && sharesOut ? currentPrice * sharesOut : null);
-
-    const currency = resolveCurrency(symbol, quoteData?.currency || pr.currency);
-
-    const financialData = {
-      symbol,
-      currency,
-      currentPrice,
-      freeCashflow:       fd.freeCashflow,
-      totalDebt:          fd.totalDebt,
-      // Equity = Market Cap - Debt (proxy when book equity unavailable)
-      totalStockholderEquity: fd.totalStockholderEquity || (marketCap && fd.totalDebt ? marketCap - fd.totalDebt : null),
-      sharesOutstanding:  sharesOut,
-      revenueGrowth:      fd.revenueGrowth,          // e.g. 0.12 → 12%
-      sector:             prof.sector || '',
-      industry:           prof.industry || '',
-      longBusinessSummary: prof.longBusinessSummary || '',
-      // Additional valuation metrics
-      pe:  dks.trailingPE || (currentPrice && dks.trailingEps ? currentPrice / dks.trailingEps : null),
-      pb:  pr.priceToBook || null,
-      roe: fd.returnOnEquity || null,
-      ebitdaMargins: fd.ebitdaMargins || null,
-      grossMargins:  fd.grossMargins  || null,
-    };
-
-    // ── 3. Fetch 2-year daily price history for technicals ────────────────
-    const history = await yahooFinance.chart(symbol, {
-      period1: new Date(Date.now() - 365 * 2 * 24 * 60 * 60 * 1000),
-      interval: '1d',
-    }).then(res => res.quotes || []).catch(() => []);
-
-    const priceData  = history.map(h => h.close).filter(v => v != null && !isNaN(v));
-    const volumeData = history.map(h => h.volume).filter(v => v != null && !isNaN(v));
-
-    // ── 4. Run the Tri-Layer Confluence Engine ────────────────────────────
-    const analysis = await generateTriLayerAnalysis(symbol, priceData, volumeData, financialData);
-
+    const [inputs, news] = await Promise.all([loadAnalysisInputs(symbol), fetchHeadlines(origin, symbol)]);
+    if (!inputs.bars.length && inputs.fundamentals.currentPrice == null) {
+      return NextResponse.json({ error: `No market data found for ${symbol}` }, { status: 404 });
+    }
+    const analysis = await generateTriLayerAnalysis(symbol, inputs, { narrative: true, news });
     return NextResponse.json(analysis);
-
   } catch (err) {
-    console.error('[Analyze]', err.message);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    console.error('[Analyze]', symbol, err.message);
+    return NextResponse.json({ error: 'Analysis failed. Please try again.' }, { status: 500 });
   }
 }
