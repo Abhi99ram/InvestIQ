@@ -552,7 +552,7 @@ export default function Landing({ onLogin }) {
         <div className="lp-wrap lp-footer-inner">
           <span className="lp-brand"><img src="/logo.png" alt="" /><span>InvestIQ <b>AI</b></span></span>
           <p>Market data via Yahoo Finance · © {new Date().getFullYear()} InvestIQ AI</p>
-          <p className="lp-disclaimer">⚠️ For information and education only — not financial advice.</p>
+          <p className="lp-disclaimer">⚠️ For information and education only — not investment advice. InvestIQ is not a SEBI-registered investment adviser or research analyst. Model scores are probabilistic, past performance does not guarantee future returns, and you should consult a registered adviser before investing.</p>
         </div>
       </footer>
     </div>

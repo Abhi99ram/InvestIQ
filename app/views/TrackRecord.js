@@ -82,6 +82,33 @@ export default function TrackRecord({ onSelectStock }) {
             ))}
           </div>
 
+          {data.latestScan?.rows?.length > 0 && (
+            <div className="card" style={{ marginBottom: 20, overflowX: 'auto' }}>
+              <div className="card-header"><h2 className="card-title">Latest daily scan — ranked by model score</h2></div>
+              <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>
+                {String(data.latestScan.day)} · model v{data.latestScan.modelVersion}. Layer scores run from −100 (negative) to +100 (positive).
+                The scan skips the news layer. Click a symbol for the full analysis.
+              </p>
+              <table className="data-table">
+                <thead><tr><th>#</th><th>Symbol</th><th>Score</th><th>Signal</th><th>Fundamentals</th><th>Price trend</th><th>Macro</th><th>Price</th></tr></thead>
+                <tbody>
+                  {data.latestScan.rows.map((r, i) => (
+                    <tr key={r.symbol}>
+                      <td style={{ color: 'var(--text-muted)' }}>{i + 1}</td>
+                      <td><strong style={{ cursor: 'pointer', color: 'var(--accent-cyan)' }} onClick={() => onSelectStock?.(r.symbol)}>{r.symbol}</strong></td>
+                      <td style={{ fontWeight: 700 }}>{r.score}</td>
+                      <td>{r.signal}</td>
+                      {[r.fundamental, r.technical, r.macro].map((v, j) => (
+                        <td key={j} style={{ color: color(v), fontVariantNumeric: 'tabular-nums' }}>{isNum(v) ? Math.round(v * 100) : '—'}</td>
+                      ))}
+                      <td>{formatPrice(r.price, r.currency || 'USD')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           <div className="card" style={{ marginBottom: 20, overflowX: 'auto' }}>
             <div className="card-header"><h2 className="card-title">By signal — next {hLabel}</h2></div>
             <table className="data-table">
