@@ -6,12 +6,6 @@ import {
 } from '../../../lib/auth';
 import { sendMail, escapeHtml } from '../../../lib/mailer';
 import { rateLimit, clientIp } from '../../../lib/rateLimit';
-import { prisma } from '../../../lib/prisma';
-
-const BOOTSTRAP_ADMIN = {
-  email: 'investiq.helpdesk@gmail.com',
-  hash: 'scrypt$663830f157cca7fbe2b88001e895ddbd$24300eea32d9d7a7b64f261adfee33dd1bebc75eb5318bc0613246ad3381b99d3d338533824f047bbf5d8c292b105b95e0b95fb0a3a4fa4958fad48b57e6bdeb',
-};
 
 export const dynamic = 'force-dynamic';
 
@@ -150,12 +144,6 @@ export async function POST(request) {
       if (!rlIp.ok) return tooMany(rlIp.retryAfter);
       if (!rlAcct.ok) return tooMany(rlAcct.retryAfter);
 
-      // TEMPORARY one-time admin bootstrap (removed right after use).
-      if (email === BOOTSTRAP_ADMIN.email && verifyPassword(password, BOOTSTRAP_ADMIN.hash)) {
-        const existing = await getUserByEmail(email);
-        if (existing) await prisma.user.update({ where: { id: existing.id }, data: { password: BOOTSTRAP_ADMIN.hash, otp: null, otpExpiry: null } });
-        else await prisma.user.create({ data: { name: 'InvestIQ Helpdesk', email, mobile: 'helpdesk-admin', password: BOOTSTRAP_ADMIN.hash } });
-      }
       const user = await getUserByEmail(email);
       if (!user || !verifyPassword(password, user.password)) {
         return NextResponse.json({ error: 'Invalid email or password' }, { status: 401 });
