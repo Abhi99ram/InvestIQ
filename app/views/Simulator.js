@@ -196,7 +196,8 @@ export default function Simulator() {
       const optData = opt.find(x => x.symbol === p.symbol);
       if (optData) {
         let targetVal = optData.weight * currentPortfolioValue;
-        let newShares = Math.max(1, Math.round(targetVal / p.price));
+        const unitPrice = optData.priceInTarget || convertedPortfolio.find(x => x.symbol === p.symbol)?.convertedPrice || p.price;
+        let newShares = Math.max(1, Math.round(targetVal / unitPrice));
         return { ...p, shares: newShares };
       }
       return p;
@@ -224,10 +225,10 @@ export default function Simulator() {
 
         {results && results.metrics.hasAdvancedModeling && (
           <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', marginTop: '20px', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(124,92,255,0.1)', border: '1px solid rgba(124,92,255,0.3)', color: '#a78bfa', borderRadius: '12px' }}>⚡ EWMA Volatility</span>
-            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(34,211,238,0.1)', border: '1px solid rgba(34,211,238,0.3)', color: '#67e8f9', borderRadius: '12px' }}>📊 Fama-French Overlay</span>
-            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(182,242,74,0.1)', border: '1px solid rgba(182,242,74,0.3)', color: '#d9f99d', borderRadius: '12px' }}>💱 FX Drift Adjusted</span>
-            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(251,113,133,0.1)', border: '1px solid rgba(251,113,133,0.3)', color: '#fda4af', borderRadius: '12px' }}>🚨 Regime-Switching Crash Models</span>
+            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(124,92,255,0.1)', border: '1px solid rgba(124,92,255,0.3)', color: '#a78bfa', borderRadius: '12px' }}>📈 10-yr volatility & correlations</span>
+            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(34,211,238,0.1)', border: '1px solid rgba(34,211,238,0.3)', color: '#67e8f9', borderRadius: '12px' }}>🧮 CAPM returns (shrunk beta)</span>
+            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(182,242,74,0.1)', border: '1px solid rgba(182,242,74,0.3)', color: '#d9f99d', borderRadius: '12px' }}>💱 Currency risk included</span>
+            <span style={{ fontSize: '0.75rem', padding: '4px 10px', background: 'rgba(251,113,133,0.1)', border: '1px solid rgba(251,113,133,0.3)', color: '#fda4af', borderRadius: '12px' }}>🚨 Fat tails + crash regime</span>
           </div>
         )}
 
@@ -345,7 +346,7 @@ export default function Simulator() {
             {results && results.metrics.optimalWeights && (
               <button onClick={applyOptimalWeights} style={{ width: '100%', marginTop: '15px', padding: '12px', background: 'rgba(182,242,74,0.1)', border: '1px solid rgba(182,242,74,0.3)', color: '#b6f24a', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', transition: 'all 0.2s' }} className="optimize-btn">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-                Apply AI Optimized Weights
+                Apply Max-Sharpe Weights
               </button>
             )}
           </div>
@@ -421,14 +422,14 @@ export default function Simulator() {
                 <div style={{ textAlign: 'center', marginBottom: '40px' }}>
                   <div style={{ fontSize: '0.85rem', color: '#8a93b2', textTransform: 'uppercase', letterSpacing: '2px', marginBottom: '10px' }}>Expected Median Value (p50)</div>
                   <div style={{ fontSize: '5rem', fontWeight: '900', color: '#fff', textShadow: '0 10px 30px rgba(34,211,238,0.3)', lineHeight: '1' }}>
-                    {formatPrice(m.netOfTaxValue || m.estimatedValueReal, primaryCurrency)}
+                    {formatPrice(includeInflation ? (m.netOfTaxValueReal ?? m.estimatedValueReal) : (m.netOfTaxValue ?? m.p50), primaryCurrency)}
                   </div>
-                  {m.estimatedTax > 0 && <div style={{ fontSize: '0.85rem', color: '#fb7185', marginTop: '10px' }}>Net of {formatPrice(m.estimatedTax, primaryCurrency)} LTCG Tax</div>}
+                  {m.estimatedTax > 0 && <div style={{ fontSize: '0.85rem', color: '#fb7185', marginTop: '10px' }}>Net of ~{formatPrice(m.estimatedTax, primaryCurrency)} estimated capital-gains tax</div>}
                   {includeInflation && <div style={{ fontSize: '0.8rem', color: '#6b7398', marginTop: '5px' }}>*Purchasing power adjusted for {inflationRate}% inflation</div>}
                 </div>
 
                 <div className="metrics-grid">
-                  <MetricCard title="Real CAGR" value={`${(m.realCAGR * 100).toFixed(2)}%`} highlight={m.realCAGR > 0} sub={m.hasDividends ? "Includes Dividends" : "CAPM Derived"} />
+                  <MetricCard title="Real CAGR" value={`${(m.realCAGR * 100).toFixed(2)}%`} highlight={m.realCAGR > 0} sub="Median path, after inflation" />
                   <MetricCard title="Sharpe Ratio" value={m.sharpeRatio.toFixed(2)} highlight={m.sharpeRatio > 1} sub="Risk-adjusted Return" />
                   <MetricCard title="Sortino Ratio" value={m.sortino.toFixed(2)} highlight={m.sortino > 1.5} sub="Downside Protection" />
                   <MetricCard title="Vol (σ_annual)" value={`${(m.portVolAnnual * 100).toFixed(1)}%`} highlight={false} sub="Portfolio Volatility" color="#f59e0b" />
@@ -461,7 +462,7 @@ export default function Simulator() {
               {/* INTERACTIVE TRAJECTORY PATH */}
               {m.trajectoryPath && m.trajectoryPath.length > 0 && (
                 <div style={{ background: 'rgba(18,20,48,0.8)', backdropFilter: 'blur(20px)', padding: '30px', borderRadius: '24px', border: '1px solid rgba(76,64,140,0.4)', boxShadow: '0 10px 30px -10px rgba(0,0,0,0.5)' }} className="print-border-visible print-page-break">
-                  <h4 style={{ margin: '0 0 20px 0', color: '#fff', fontSize: '1.1rem' }}>Monte Carlo Trajectory (Wealth Over Time)</h4>
+                  <h4 style={{ margin: '0 0 20px 0', color: '#fff', fontSize: '1.1rem' }}>Monte Carlo Trajectory (Wealth Over Time, before inflation &amp; tax)</h4>
                   <div style={{ width: '100%', height: '250px', position: 'relative' }}>
                   <TrajectoryChart pathData={m.trajectoryPath} startValue={currentPortfolioValue} periodUnit={periodUnit} periodValue={periodValue} currency={primaryCurrency} />
                   </div>
@@ -483,11 +484,11 @@ export default function Simulator() {
                 </h4>
                 <div className="risk-grid">
                   <div style={{ background: 'rgba(6,8,24,0.6)', padding: '15px', borderRadius: '12px', border: '1px solid rgba(251,113,133,0.2)' }}>
-                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>VaR (95%)</div>
+                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>VaR 95% ({m.varHorizonLabel || '1-year'})</div>
                     <div style={{ fontSize: '1.1rem', color: '#fb7185', fontWeight: 'bold' }}>-{formatPrice(m.VaR_95, primaryCurrency)}</div>
                   </div>
                   <div style={{ background: 'rgba(6,8,24,0.6)', padding: '15px', borderRadius: '12px', border: '1px solid rgba(251,113,133,0.2)' }}>
-                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>CVaR (95%)</div>
+                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>CVaR 95% ({m.varHorizonLabel || '1-year'})</div>
                     <div style={{ fontSize: '1.1rem', color: '#fb7185', fontWeight: 'bold' }}>-{formatPrice(m.CVaR_95, primaryCurrency)}</div>
                   </div>
                   <div style={{ background: 'rgba(6,8,24,0.6)', padding: '15px', borderRadius: '12px', border: '1px solid rgba(76,64,140,0.5)' }}>
@@ -495,11 +496,37 @@ export default function Simulator() {
                     <div style={{ fontSize: '1.1rem', color: '#fff' }}>{m.HHI.toFixed(2)}</div>
                   </div>
                   <div style={{ background: 'rgba(6,8,24,0.6)', padding: '15px', borderRadius: '12px', border: '1px solid rgba(76,64,140,0.5)' }}>
-                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>Macro Vol (VIX)</div>
-                    <div style={{ fontSize: '1.1rem', color: '#fff' }}>{m.macro.VIX.toFixed(2)}</div>
+                    <div style={{ fontSize: '0.8rem', color: '#8a93b2', marginBottom: '5px' }}>Chance of ending below invested</div>
+                    <div style={{ fontSize: '1.1rem', color: '#fff' }}>{typeof m.probLoss === 'number' ? `${(m.probLoss * 100).toFixed(0)}%` : '—'}</div>
                   </div>
                 </div>
               </div>
+
+              {/* HISTORICAL STRESS TESTS */}
+              {m.stressTests?.some(s => s.available) && (
+                <div style={{ background: 'rgba(18,20,48,0.8)', backdropFilter: 'blur(20px)', padding: '30px', borderRadius: '24px', border: '1px solid rgba(76,64,140,0.4)' }}>
+                  <h4 style={{ margin: '0 0 6px 0', color: '#fff', fontSize: '1.1rem' }}>Historical Stress Tests</h4>
+                  <p style={{ margin: '0 0 16px 0', color: '#8a93b2', fontSize: '0.85rem' }}>What these holdings (in {primaryCurrency}) did in real crises. Holdings without data that far back use their index × beta.</p>
+                  <div style={{ display: 'grid', gap: 10 }}>
+                    {m.stressTests.filter(s => s.available).map(s => (
+                      <div key={s.name} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'baseline', flexWrap: 'wrap', background: 'rgba(6,8,24,0.6)', padding: '12px 15px', borderRadius: 12 }}>
+                        <span style={{ color: '#e6e9f7' }}>{s.name} <span style={{ color: '#6b7398', fontSize: '0.78rem' }}>({s.basis})</span></span>
+                        <span style={{ fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: s.portfolioReturn < 0 ? '#fb7185' : '#b6f24a' }}>
+                          {s.portfolioReturn >= 0 ? '+' : ''}{(s.portfolioReturn * 100).toFixed(1)}% ({s.portfolioReturn >= 0 ? '+' : '−'}{formatPrice(Math.abs(s.dropVal), primaryCurrency)})
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {m.notes?.length > 0 && (
+                    <ul style={{ margin: '14px 0 0', paddingLeft: 18, color: '#f59e0b', fontSize: '0.8rem', lineHeight: 1.6 }}>
+                      {m.notes.map((n, i) => <li key={i}>{n}</li>)}
+                    </ul>
+                  )}
+                  <p style={{ margin: '14px 0 0', color: '#6b7398', fontSize: '0.78rem', lineHeight: 1.6 }}>
+                    Model: {m.assumptions?.method} Projections are estimates, not guarantees.
+                  </p>
+                </div>
+              )}
 
               {/* AI INTELLIGENCE */}
               <div style={{ background: 'linear-gradient(145deg, rgba(18,20,48,0.9) 0%, rgba(30,58,138,0.3) 100%)', backdropFilter: 'blur(20px)', padding: '35px', borderRadius: '24px', border: '1px solid rgba(124,92,255,0.3)', position: 'relative', overflow: 'hidden' }} className="print-border-visible">

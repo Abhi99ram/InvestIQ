@@ -1,627 +1,329 @@
 import { NextResponse } from 'next/server';
 import YahooFinanceClass from 'yahoo-finance2';
-import * as math from 'mathjs';
-import { jStat } from 'jstat';
 import { callAI } from '../../lib/ai-provider';
 import { rateLimit, clientIp } from '../../../lib/rateLimit';
+import { MARKET_ASSUMPTIONS } from '../../../lib/engine/fundamental';
+import {
+  monthlySeries, convertSeries, logReturns, estimateBeta, buildRiskModel, simulatePortfolio,
+  tailRisk, shareBelow, stressTest, estimateIndianTax, seedFrom, STRESS_SCENARIOS,
+} from '../../../lib/simulator';
+
+export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 const yahooFinance = new YahooFinanceClass({ suppressNotices: ['yahooSurvey'] });
+const LENIENT = { validateResult: false };
 
 const cache = new Map();
-const CACHE_TTL = 10 * 60 * 1000;
+const CACHE_TTL = 30 * 60 * 1000;
+async function cached(key, fn) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.time < CACHE_TTL) return hit.data;
+  const data = await fn();
+  if (data) cache.set(key, { data, time: Date.now() });
+  return data;
+}
 
-function getCached(key) {
-  const entry = cache.get(key);
-  if (entry && Date.now() - entry.time < CACHE_TTL) return entry.data;
-  return null;
+const HISTORY_START = (() => { const d = new Date(); d.setFullYear(d.getFullYear() - 20); return d.toISOString().slice(0, 10); })();
+
+const monthlyChart = (symbol) => cached(`M_${symbol}`, async () => {
+  const r = await yahooFinance.chart(symbol, { period1: HISTORY_START, interval: '1mo' }, LENIENT).catch(() => null);
+  const s = monthlySeries(r?.quotes || []);
+  return s.size ? s : null;
+});
+const quoteOf = (symbol) => cached(`Q_${symbol}`, () => yahooFinance.quote(symbol, {}, LENIENT).catch(() => null));
+
+const isIndianSymbol = (s) => s.endsWith('.NS') || s.endsWith('.BO') || s === '^NSEI' || s === '^BSESN';
+const kindOf = (s) => (s.includes('=F') ? 'commodity' : /-(USD|INR|EUR)$/.test(s) ? 'crypto' : 'equity');
+
+function benchmarkFor(symbol) {
+  if (isIndianSymbol(symbol)) return '^NSEI';
+  if (symbol.endsWith('.L')) return '^FTSE';
+  if (symbol.endsWith('.AX')) return '^AXJO';
+  if (symbol.endsWith('.TO')) return '^GSPTSE';
+  if (symbol.endsWith('.T')) return '^N225';
+  if (symbol.endsWith('.HK')) return '^HSI';
+  if (symbol.endsWith('.DE')) return '^GDAXI';
+  if (symbol.endsWith('.PA')) return '^FCHI';
+  return '^GSPC';
 }
-function setCache(key, data) {
-  cache.set(key, { data, time: Date.now() });
+
+/** Monthly FX series and latest rate converting `from` → `to` (tries the inverse pair too). */
+async function fxPair(from, to) {
+  if (from === to) return { series: null, rate: 1 };
+  const direct = `${from}${to}=X`;
+  const [s, q] = await Promise.all([monthlyChart(direct), quoteOf(direct)]);
+  if (s || q?.regularMarketPrice) return { series: s, rate: q?.regularMarketPrice || [...(s?.values() || [])].pop() || null };
+  const inverse = `${to}${from}=X`;
+  const [si, qi] = await Promise.all([monthlyChart(inverse), quoteOf(inverse)]);
+  const series = si ? new Map([...si].map(([k, v]) => [k, 1 / v])) : null;
+  const rate = qi?.regularMarketPrice ? 1 / qi.regularMarketPrice : series ? [...series.values()].pop() : null;
+  return { series, rate };
 }
+
+function riskFreeFor(currency, liveUs10y) {
+  if (currency === 'USD' && liveUs10y) return liveUs10y / 100;
+  return (MARKET_ASSUMPTIONS[currency] || MARKET_ASSUMPTIONS.DEFAULT).riskFree;
+}
+const erpFor = (currency) => (MARKET_ASSUMPTIONS[currency] || MARKET_ASSUMPTIONS.DEFAULT).erp;
 
 export async function POST(request) {
   const rl = rateLimit(`sim:${clientIp(request)}`, 20, 10 * 60 * 1000);
   if (!rl.ok) return NextResponse.json({ error: `Too many simulations. Try again in ${rl.retryAfter}s.` }, { status: 429 });
-  let reqBody = {};
+  let reqBody;
   try {
     reqBody = await request.json();
-  } catch (e) {
+  } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const { portfolio = [], periodValue = 1, periodUnit = 'Years', inflationRate = 6, includeInflation = true, totalInvested = 10000, targetCurrency = 'USD' } = reqBody;
+  const { periodValue = 1, periodUnit = 'Years', inflationRate = 6, includeInflation = true, targetCurrency = 'USD' } = reqBody;
+  const portfolio = (Array.isArray(reqBody.portfolio) ? reqBody.portfolio : [])
+    .filter(p => typeof p?.symbol === 'string' && /^[A-Z0-9.^=&_-]{1,25}$/i.test(p.symbol) && Number(p.shares) > 0)
+    .slice(0, 25)
+    .map(p => ({ ...p, symbol: p.symbol.toUpperCase(), shares: Number(p.shares) }));
+  if (portfolio.length === 0) return NextResponse.json({ error: 'Portfolio is empty' }, { status: 400 });
 
-  if (portfolio.length === 0) {
-    return NextResponse.json({ error: 'Portfolio is empty' }, { status: 400 });
-  }
+  let years = Number(periodValue) || 1;
+  if (periodUnit === 'Months') years /= 12;
+  if (periodUnit === 'Weeks') years /= 52;
+  if (periodUnit === 'Days') years /= 365;
+  years = Math.min(Math.max(years, 1 / 365), 30);
+  const inflation = includeInflation ? (Number(inflationRate) || 0) / 100 : 0;
 
   try {
-    let macro = getCached('MACRO');
-    if (!macro) {
-      const macroSymbols = ['^VIX', '^TNX', 'USDINR=X', '^INBMK', 'GC=F', '^NSEI', '^GSPC'];
-      macro = {};
-      await Promise.all(macroSymbols.map(async (sym) => {
-        try {
-          const q = await yahooFinance.quote(sym);
-          macro[sym] = q.regularMarketPrice;
-        } catch {
-          macro[sym] = null;
-        }
-      }));
-      setCache('MACRO', macro);
-    }
+    const [vixQ, tnxQ] = await Promise.all([quoteOf('^VIX'), quoteOf('^TNX')]);
+    const VIX = vixQ?.regularMarketPrice ?? null;
+    const US10Y = tnxQ?.regularMarketPrice ?? null;
+    const rfTarget = riskFreeFor(targetCurrency, US10Y);
+    const notes = [];
 
-    const VIX = macro['^VIX'] || 15;
-    const US10Y = macro['^TNX'] || 4.2;
-    const USDINR = macro['USDINR=X'] || 83.5;
-    const IN10Y = macro['^INBMK'] || 7.1;
-
-    const isAllIndian = portfolio.every(p => p.symbol.endsWith('.NS') || p.symbol.endsWith('.BO') || p.symbol === '^NSEI');
-    const riskFreeRateAnnual = (IN10Y || 7.1) / 100;
-    const equityRiskPremium = 0.055; 
-
-    let T_years = periodValue || 1;
-    if (periodUnit === 'Months') T_years = periodValue / 12;
-    if (periodUnit === 'Weeks') T_years = periodValue / 52;
-    if (periodUnit === 'Days') T_years = periodValue / 365;
-    const T_steps = Math.max(Math.round(T_years * 12), 1);
-
-    const tenYearsAgo = new Date();
-    tenYearsAgo.setFullYear(tenYearsAgo.getFullYear() - 10);
-    const period10Yr = tenYearsAgo.toISOString().split('T')[0];
-
-    const fiveYearsAgo = new Date();
-    fiveYearsAgo.setFullYear(fiveYearsAgo.getFullYear() - 5);
-    const period5Yr = fiveYearsAgo.toISOString().split('T')[0];
-
-    const getBenchmarkSymbol = (symbol) => {
-      if (symbol.includes('=F')) return 'GC=F';
-      if (symbol.endsWith('.NS') || symbol.endsWith('.BO') || symbol === '^NSEI' || symbol === '^BSESN') return '^NSEI';
-      if (symbol.endsWith('.L')) return '^FTSE';
-      if (symbol.endsWith('.AX')) return '^AXJO';
-      if (symbol.endsWith('.TO')) return '^GSPTSE';
-      if (symbol.endsWith('.T')) return '^N225';
-      if (symbol.endsWith('.HK')) return '^HSI';
-      if (symbol.endsWith('.DE')) return '^GDAXI';
-      if (symbol.endsWith('.PA')) return '^FCHI';
-      return '^GSPC';
-    };
-
-    const uniqueBenchmarks = [...new Set(portfolio.map(p => getBenchmarkSymbol(p.symbol)))];
-    const benchmarkReturns = {};
-
-    await Promise.all(uniqueBenchmarks.map(async (bmSym) => {
-      const cacheKey = `BENCHMARK_${bmSym}`;
-      let prices = getCached(cacheKey);
-      if (!prices) {
-        try {
-          const hist = await yahooFinance.chart(bmSym, { period1: period10Yr, interval: '1mo' }).then(r => r.quotes || []).catch(() => []);
-          prices = hist.map(h => h.close).filter(Boolean);
-          if (prices.length > 0) setCache(cacheKey, prices);
-        } catch(e) { prices = []; }
-      }
-      
-      let rets = [];
-      if (prices) {
-        for(let i=1; i<prices.length; i++) {
-          rets.push((prices[i] - prices[i-1]) / prices[i-1]);
-        }
-      }
-      benchmarkReturns[bmSym] = rets;
+    // 1. Load every holding: quote, monthly history, its index, and the FX path into the target currency.
+    const loaded = await Promise.all(portfolio.map(async (p) => {
+      const [q, hist] = await Promise.all([quoteOf(p.symbol), monthlyChart(p.symbol)]);
+      const currency = q?.currency || p.currency || (isIndianSymbol(p.symbol) ? 'INR' : 'USD');
+      const kind = kindOf(p.symbol);
+      const benchSym = benchmarkFor(p.symbol);
+      const [bench, fx] = await Promise.all([kind === 'equity' ? monthlyChart(benchSym) : null, fxPair(currency, targetCurrency)]);
+      return { p, q: q || {}, hist, currency, kind, benchSym, bench, fx };
     }));
 
-    // 1. Fetch all asset data and calculate converted prices
-    const assetsWithQuotes = await Promise.all(portfolio.map(async (p) => {
-      const cacheKey = `ASSET_${p.symbol}`;
-      let data = getCached(cacheKey);
-      
-      const isIndian = p.symbol.endsWith('.NS') || p.symbol.endsWith('.BO') || p.symbol === '^NSEI';
-      const isMetal = p.symbol.includes('=F');
-      const fetchPeriod = isIndian ? period10Yr : period5Yr;
+    const assets = [];
+    for (const a of loaded) {
+      const price = a.q.regularMarketPrice || Number(a.p.price);
+      if (!(price > 0)) { notes.push(`${a.p.symbol}: no price available — excluded.`); continue; }
+      if (!(a.fx.rate > 0)) { notes.push(`${a.p.symbol}: no ${a.currency}→${targetCurrency} exchange rate — excluded.`); continue; }
+      if (a.currency !== targetCurrency && !a.fx.series) notes.push(`${a.p.symbol}: no FX history, so currency risk is understated.`);
 
-      if (!data) {
-        let quote = null;
-        let hist = [];
-        try {
-          [quote, hist] = await Promise.all([
-            yahooFinance.quote(p.symbol).catch(() => null),
-            yahooFinance.chart(p.symbol, { period1: fetchPeriod, interval: '1mo' }).then(r => r.quotes || []).catch(() => [])
-          ]);
-        } catch (e) {}
-        
-        data = { quote, hist };
-        if (quote && hist.length > 0) setCache(cacheKey, data);
+      const localSeries = a.hist || new Map();
+      const targetSeries = convertSeries(localSeries, a.fx.series, a.fx.rate);
+      const localRets = logReturns(localSeries);
+      const benchRets = a.bench ? logReturns(a.bench) : null;
+
+      let beta = { raw: null, adjusted: a.kind === 'equity' ? 1 : 0, observations: 0 };
+      if (a.kind === 'equity') {
+        beta = benchRets ? estimateBeta(localRets, benchRets, { fallback: isNum(a.q.beta) ? a.q.beta : 1 }) : { raw: a.q.beta ?? 1, adjusted: 1, observations: 0 };
       }
-
-      const q = data.quote || {};
-      const histPrices = data.hist.map(h => h.close).filter(Boolean);
-      
-      let rets = [];
-      for(let i=1; i<histPrices.length; i++) {
-        rets.push((histPrices[i] - histPrices[i-1]) / histPrices[i-1]);
-      }
-      
-      const price = q.regularMarketPrice || p.price;
-      const pCur = q.currency || (isIndian ? 'INR' : 'USD');
-      
-      let conversionRate = 1;
-      if (pCur !== targetCurrency) {
-        if (pCur === 'USD' && targetCurrency === 'INR') {
-          conversionRate = USDINR;
-        } else if (pCur === 'INR' && targetCurrency === 'USD') {
-          conversionRate = 1 / USDINR;
-        } else {
-          try {
-            const exQuote = await yahooFinance.quote(`${pCur}${targetCurrency}=X`);
-            conversionRate = exQuote?.regularMarketPrice || 1;
-          } catch {
-            if (pCur === 'EUR' && targetCurrency === 'INR') conversionRate = 91;
-            else if (pCur === 'GBP' && targetCurrency === 'INR') conversionRate = 106;
-            else if (pCur === 'JPY' && targetCurrency === 'INR') conversionRate = 0.55;
-            else if (pCur === 'CAD' && targetCurrency === 'INR') conversionRate = 61;
-            else if (pCur === 'AUD' && targetCurrency === 'INR') conversionRate = 55;
-            else conversionRate = 1;
-          }
-        }
-      }
-
-      const convertedPrice = price * conversionRate;
-      const convertedValue = p.shares * convertedPrice;
-
-      return {
-        p,
-        q,
-        price,
-        convertedPrice,
-        convertedValue,
-        histPrices,
-        rets,
-        isIndian,
-        isMetal,
-        pCur
-      };
-    }));
-
-    // 2. Calculate total converted value
-    const totalInvestedConverted = assetsWithQuotes.reduce((sum, asset) => sum + asset.convertedValue, 0) || 1;
-
-    // 3. Process each asset to build assetData with correct weights
-    const assetData = [];
-    assetsWithQuotes.forEach(({ p, q, price, convertedPrice, convertedValue, histPrices, rets, isIndian, isMetal, pCur }) => {
-      const weight = convertedValue / totalInvestedConverted;
-
-      // UPGRADE 1: Exponentially Weighted Moving Average (EWMA) Volatility
-      let stdDevMonthly = 0;
-      if (rets.length > 0) {
-        const lambda = 0.90; // Emphasize recent volatility
-        let ewmaVar = math.variance(rets) || 0.001; 
-        for(let i=1; i<rets.length; i++) {
-           ewmaVar = lambda * ewmaVar + (1 - lambda) * Math.pow(rets[i], 2);
-        }
-        stdDevMonthly = Math.sqrt(ewmaVar);
-      } else {
-        stdDevMonthly = 0.20 / Math.sqrt(12);
-      }
-      const stdDevAnnual = stdDevMonthly * Math.sqrt(12);
-      
-      const bmSym = getBenchmarkSymbol(p.symbol);
-      let benchRets = benchmarkReturns[bmSym] || [];
-      
-      let beta = q.beta || 1.0;
-      if (rets.length > 0 && benchRets.length > 0) {
-        const minLen = Math.min(rets.length, benchRets.length);
-        if (minLen > 2) {
-          const rSliced = rets.slice(-minLen);
-          const bSliced = benchRets.slice(-minLen);
-          const cov = math.mean(math.dotMultiply(math.subtract(rSliced, math.mean(rSliced)), math.subtract(bSliced, math.mean(bSliced))));
-          const varBench = math.variance(bSliced);
-          if (varBench > 0) beta = cov / varBench;
-        }
-      }
-
-      // trailingAnnualDividendYield is a fraction; dividendYield is in percent (0.31 = 0.31%)
-      const divYieldAnnual = q.trailingAnnualDividendYield || (q.dividendYield ? q.dividendYield / 100 : 0);
-      
-      // UPGRADE 2: Fama-French 3-Factor Approximation (Size & Value Premiums)
-      let sizePremium = 0;
-      let valuePremium = 0;
-      
-      if (q.marketCap && q.marketCap > 0 && !isMetal && !p.symbol.startsWith('^')) {
-         const capThreshold = isIndian ? 150e9 : 2e9; // 150B INR or 2B USD roughly
-         if (q.marketCap < capThreshold) sizePremium = 0.015; // 1.5% size premium
-      }
-      
-      if (q.trailingPE && q.trailingPE > 0 && !isMetal && !p.symbol.startsWith('^')) {
-         if (q.trailingPE < 15) valuePremium = 0.015; // 1.5% value premium
-         else if (q.trailingPE > 40) valuePremium = -0.01; // Overvalued penalty
-      }
-
-      // UPGRADE 3: FX Drift for global portfolios mapped to INR
-      let fxDriftAnnual = 0;
-      if (targetCurrency === 'INR' && !isIndian && !p.symbol.startsWith('^NSEI') && !p.symbol.endsWith('.BO')) {
-         fxDriftAnnual = 0.025; // Historical average 2.5% INR depreciation vs USD
-      }
-
-      // Final Total Expected Return
-      const capmReturnAnnual = riskFreeRateAnnual + beta * equityRiskPremium;
-      let totalExpectedReturnAnnual = capmReturnAnnual + divYieldAnnual + sizePremium + valuePremium + fxDriftAnnual;
-      const expectedReturnMonthly = Math.pow(1 + totalExpectedReturnAnnual, 1/12) - 1;
-
+      const rfLocal = riskFreeFor(a.currency, US10Y);
+      const premium = a.kind === 'equity' ? beta.adjusted * erpFor(a.currency) : 0;
       let liquidityPenalty = 0;
-      if (q.averageVolume && q.marketCap) {
-        const dailyTradedValue = q.averageVolume * price;
-        const turnoverRatio = dailyTradedValue / q.marketCap;
-        if (turnoverRatio < 0.001) liquidityPenalty = 0.02;
-      }
-      
-      let sector = q.sector || (isMetal ? 'Commodities' : (isIndian ? 'Indian Equity' : 'Global Equity'));
-      if (p.symbol.startsWith('^')) sector = 'Index / Macro';
-      let geo = isIndian ? 'India' : 'US/Global';
+      if (a.q.averageVolume && a.q.marketCap && a.q.averageVolume * price / a.q.marketCap < 0.001) liquidityPenalty = 0.02;
+      const fxCarry = a.currency !== targetCurrency ? rfTarget - rfLocal : 0;
+      const expectedReturnAnnual = rfLocal + premium - liquidityPenalty + fxCarry;
 
-      assetData.push({
-        symbol: p.symbol,
-        name: p.name || q.shortName || q.longName,
-        type: p.type,
-        weight,
-        targetWeight: weight,
-        pe: q.trailingPE || 'N/A',
-        beta,
-        divYieldAnnual,
-        sizePremium,
-        valuePremium,
-        fxDriftAnnual,
+      const isIndian = isIndianSymbol(a.p.symbol);
+      let sector = a.q.sector || (a.kind === 'commodity' ? 'Commodities' : a.kind === 'crypto' ? 'Crypto' : isIndian ? 'Indian Equity' : 'Global Equity');
+      if (a.p.symbol.startsWith('^')) sector = 'Index';
+
+      assets.push({
+        symbol: a.p.symbol,
+        name: a.p.name || a.q.shortName || a.q.longName || a.p.symbol,
+        kind: a.kind,
+        currency: a.currency,
+        value: a.p.shares * price * a.fx.rate,
+        priceInTarget: price * a.fx.rate,
+        returns: logReturns(targetSeries),
+        targetSeries,
+        proxy: a.bench ? convertSeries(a.bench, a.fx.series, a.fx.rate) : null,
+        beta: beta.adjusted,
+        rawBeta: beta.raw,
+        expectedReturnAnnual,
+        fxCarry,
+        liquidityPenalty,
+        divYieldAnnual: a.q.trailingAnnualDividendYield || (a.q.dividendYield ? a.q.dividendYield / 100 : 0),
+        pe: a.q.trailingPE || 'N/A',
         sector,
-        geo,
-        stdDevMonthly,
-        stdDevAnnual,
-        expectedReturnMonthly: expectedReturnMonthly - (liquidityPenalty/12),
-        expectedReturnAnnual: totalExpectedReturnAnnual,
-        returns: rets,
-        isLimitedData: histPrices.length < 12,
-        liquidityPenalty
-      });
-    });
-
-    const N = assetData.length;
-    let covMat = Array(N).fill(0).map(() => Array(N).fill(0));
-    let corMat = Array(N).fill(0).map(() => Array(N).fill(0));
-    
-    const validLengths = assetData.map(a => a.returns.length).filter(l => l > 2);
-    const minLen = validLengths.length > 0 ? Math.min(...validLengths) : 0;
-
-    if (minLen > 2) {
-      for (let i = 0; i < N; i++) {
-        for (let j = 0; j < N; j++) {
-          let r_i = assetData[i].returns.slice(-minLen);
-          let r_j = assetData[j].returns.slice(-minLen);
-          
-          // Pad with zeroes if an asset has missing/delisted history
-          if (r_i.length < minLen) r_i = Array(minLen).fill(0);
-          if (r_j.length < minLen) r_j = Array(minLen).fill(0);
-
-          const cv = math.mean(math.dotMultiply(math.subtract(r_i, math.mean(r_i)), math.subtract(r_j, math.mean(r_j))));
-          covMat[i][j] = cv;
-          const sd_i = math.std(r_i) || 0.001;
-          const sd_j = math.std(r_j) || 0.001;
-          corMat[i][j] = cv / (sd_i * sd_j);
-        }
-      }
-    } else {
-      for (let i = 0; i < N; i++) {
-        covMat[i][i] = Math.pow(assetData[i].stdDevMonthly, 2);
-        corMat[i][i] = 1;
-      }
-    }
-
-    const buildCholesky = (covarianceMatrix) => {
-      const regCov = covarianceMatrix.map((row, i) => row.map((val, j) => i === j ? val + 1e-6 : val));
-      let L = Array(N).fill(0).map(() => Array(N).fill(0));
-      try {
-        for (let i = 0; i < N; i++) {
-          for (let j = 0; j <= i; j++) {
-            let sum = 0;
-            for (let k = 0; k < j; k++) sum += L[i][k] * L[j][k];
-            if (i === j) L[i][j] = Math.sqrt(Math.max(regCov[i][i] - sum, 1e-10));
-            else L[i][j] = (1.0 / L[j][j]) * (regCov[i][j] - sum);
-          }
-        }
-      } catch(e) {
-        L = Array(N).fill(0).map(() => Array(N).fill(0));
-        for (let i = 0; i < N; i++) L[i][i] = Math.sqrt(Math.max(regCov[i][i], 1e-10));
-      }
-      return L;
-    };
-
-    const L_normal = buildCholesky(covMat);
-
-    let crisisCovMat = Array(N).fill(0).map(() => Array(N).fill(0));
-    for (let i = 0; i < N; i++) {
-      for (let j = 0; j < N; j++) {
-        if (i === j) {
-          crisisCovMat[i][j] = Math.pow(assetData[i].stdDevMonthly, 2);
-        } else {
-          crisisCovMat[i][j] = 0.85 * assetData[i].stdDevMonthly * assetData[j].stdDevMonthly;
-        }
-      }
-    }
-    const L_crisis = buildCholesky(crisisCovMat);
-
-    let portVar = 0;
-    for(let i=0; i<N; i++) {
-      for(let j=0; j<N; j++) {
-        portVar += assetData[i].weight * assetData[j].weight * covMat[i][j] * 12;
-      }
-    }
-    const portVolAnnual = Math.sqrt(Math.max(portVar, 0.0001));
-
-    const M_PATHS = 10000;
-    const terminalValues = new Float32Array(M_PATHS);
-    const crisisTerminalValues = new Float32Array(M_PATHS); // Parallel full-crisis run for deterministic testing
-    const tDistScale = Math.sqrt(3 / 5);
-    
-    // Build trajectory snapshots at each yearly interval (or final step)
-    // We always produce at least 2 data points: year 0 (start) and year N (end)
-    // For sub-1-year horizons we still show start -> end spread.
-    const snapshotYears = [];
-    for (let y = 0; y <= Math.ceil(T_years); y++) {
-      snapshotYears.push(Math.min(y, T_years));
-    }
-    // Map year index → which month step captures it
-    const snapshotSteps = snapshotYears.map(y => Math.min(Math.round(y * 12), T_steps));
-
-    // yearlySnapshots[snapIdx][pathIdx] = portfolio value
-    const yearlySnapshots = snapshotYears.map(() => new Float32Array(M_PATHS));
-
-    for (let p = 0; p < M_PATHS; p++) {
-      let currentVal = totalInvestedConverted;
-      let crisisVal = totalInvestedConverted;
-      let currentWeights = assetData.map(a => a.weight);
-
-      // year 0 always = starting value
-      yearlySnapshots[0][p] = totalInvestedConverted;
-
-      let snapIdx = 1; // next snapshot to fill
-
-      for (let t = 1; t <= T_steps; t++) {
-        // rebalance annually
-        if (t % 12 === 0) {
-          currentWeights = assetData.map(a => a.targetWeight);
-        }
-
-        const T_draws = Array(N).fill(0).map(() => jStat.studentt.inv(Math.random(), 5) * tDistScale);
-
-        let portRetMonth = 0;
-        let crisisRetMonth = 0;
-        const isCrashRegime = Math.random() < 0.02;
-        const activeL = isCrashRegime ? L_crisis : L_normal;
-
-        for (let i = 0; i < N; i++) {
-          let corrZ = 0;
-          let corrZCrisis = 0;
-          for (let j = 0; j <= i; j++) {
-            corrZ += activeL[i][j] * T_draws[j];
-            corrZCrisis += L_crisis[i][j] * T_draws[j];
-          }
-          let expectedRet = assetData[i].expectedReturnMonthly;
-          let regimeAdjustedRet = isCrashRegime ? (expectedRet - (1.5 * assetData[i].stdDevMonthly)) : expectedRet;
-          portRetMonth += currentWeights[i] * (regimeAdjustedRet + corrZ);
-          crisisRetMonth += currentWeights[i] * ((expectedRet - (1.5 * assetData[i].stdDevMonthly)) + corrZCrisis);
-        }
-
-        currentVal *= (1 + portRetMonth);
-        crisisVal *= (1 + crisisRetMonth);
-
-        // capture snapshot when we hit a snapshot step
-        if (snapIdx < snapshotSteps.length && t === snapshotSteps[snapIdx]) {
-          yearlySnapshots[snapIdx][p] = currentVal;
-          snapIdx++;
-        }
-      }
-
-      // fill any remaining unfilled snapshots (shouldn't happen but defensive)
-      while (snapIdx < snapshotYears.length) {
-        yearlySnapshots[snapIdx][p] = currentVal;
-        snapIdx++;
-      }
-
-      terminalValues[p] = currentVal;
-      crisisTerminalValues[p] = crisisVal;
-    }
-
-    const trajectoryPath = [];
-    for (let y = 0; y < snapshotYears.length; y++) {
-      const snapshot = yearlySnapshots[y].slice().sort((a, b) => a - b);
-      const p5v  = snapshot[Math.floor(0.05 * M_PATHS)] || totalInvestedConverted;
-      const p50v = snapshot[Math.floor(0.50 * M_PATHS)] || totalInvestedConverted;
-      const p90v = snapshot[Math.floor(0.90 * M_PATHS)] || totalInvestedConverted;
-      trajectoryPath.push({
-        year: snapshotYears[y],
-        p5: p5v,
-        p50: p50v,
-        p90: p90v
+        geo: isIndian ? 'India' : a.kind === 'equity' ? 'US/Global' : 'Global',
+        isIndianEquity: isIndian && a.kind === 'equity',
       });
     }
+    if (!assets.length) return NextResponse.json({ error: 'Could not load market data for any holding.', notes }, { status: 502 });
 
-    terminalValues.sort();
-    crisisTerminalValues.sort();
-    
-    const p5 = terminalValues[Math.floor(0.05 * M_PATHS)];
-    const p10 = terminalValues[Math.floor(0.10 * M_PATHS)];
-    const p50 = terminalValues[Math.floor(0.50 * M_PATHS)];
-    const p90 = terminalValues[Math.floor(0.90 * M_PATHS)];
+    const startValue = assets.reduce((s, a) => s + a.value, 0);
+    assets.forEach(a => { a.weight = a.value / startValue; });
+    const weights = assets.map(a => a.weight);
+    const kinds = assets.map(a => a.kind);
 
-    const VaR_95 = Math.max(totalInvestedConverted - p5, 0);
-    const crisisVaR_95 = Math.max(totalInvestedConverted - crisisTerminalValues[Math.floor(0.05 * M_PATHS)], 0);
-    
-    let tailSum = 0, tailCount = 0;
-    for(let i=0; i<Math.floor(0.05 * M_PATHS); i++) {
-      tailSum += terminalValues[i];
-      tailCount++;
-    }
-    const CVaR_95 = Math.max(totalInvestedConverted - (tailSum / tailCount), 0);
+    // 2. Risk model in the target currency.
+    const risk = buildRiskModel(assets.map(a => ({ returns: a.returns, kind: a.kind })));
+    const volsMonthly = risk.vols.map(v => v.monthly);
+    risk.vols.forEach((v, i) => { if (v.limited) notes.push(`${assets[i].symbol}: under a year of history — volatility assumed.`); });
+    const n = assets.length;
+    let portVarMonthly = 0;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) portVarMonthly += weights[i] * weights[j] * volsMonthly[i] * volsMonthly[j] * risk.corr[i][j];
+    const portVolAnnual = Math.sqrt(portVarMonthly * 12);
+    const expectedAnnual = assets.map(a => a.expectedReturnAnnual);
+    const portExpected = weights.reduce((s, w, i) => s + w * expectedAnnual[i], 0);
 
-    const HHI = assetData.reduce((sum, a) => sum + Math.pow(a.weight, 2), 0);
-    
-    let maxCorr = 0;
-    for(let i=0; i<N; i++) {
-      for(let j=i+1; j<N; j++) {
-        if(corMat[i][j] > maxCorr) maxCorr = corMat[i][j];
+    // 3. Monte Carlo (fewer paths for very large/long problems to stay within the time limit).
+    const steps = Math.max(1, Math.round(years * 12));
+    const paths = Math.max(2000, Math.min(10000, Math.floor(3e8 / (steps * (n * n / 2 + n + 8)))));
+    const seed = seedFrom(JSON.stringify([assets.map(a => [a.symbol, Math.round(a.weight * 1e4)]), years, targetCurrency]));
+    const sim = simulatePortfolio({ weights, expectedAnnual, volsMonthly, corr: risk.corr, kinds, startValue, years, paths, seed });
+
+    const q = (x) => sim.terminal[Math.min(sim.terminal.length - 1, Math.floor(x * sim.terminal.length))];
+    const p5 = q(0.05), p10 = q(0.1), p50 = q(0.5), p90 = q(0.9);
+    const { var95: VaR_95, cvar95: CVaR_95 } = tailRisk(sim.oneYear, startValue);
+    const h = sim.oneYearHorizon;
+    const varHorizonLabel = h >= 0.99 ? '1-year' : h >= 1 / 12 - 1e-9 ? `${Math.round(h * 12)}-month` : `${Math.round(h * 365)}-day`;
+
+    const projectedCAGR = Math.pow(p50 / startValue, 1 / years) - 1;
+    const realCAGR = (1 + projectedCAGR) / (1 + inflation) - 1;
+    const sharpeRatio = portVolAnnual > 0 ? (portExpected - rfTarget) / portVolAnnual : 0;
+    let down = 0;
+    for (const v of sim.oneYear) { const r = Math.pow(v / startValue, 1 / h) - 1; if (r < rfTarget) down += (r - rfTarget) ** 2; }
+    const downsideDev = Math.sqrt(down / sim.oneYear.length) || 0.001;
+    const sortino = (portExpected - rfTarget) / downsideDev;
+    const probLoss = shareBelow(sim.terminal, startValue);
+    const probBelowInflation = shareBelow(sim.terminal, startValue * Math.pow(1 + inflation, years));
+
+    const HHI = weights.reduce((s, w) => s + w * w, 0);
+    const riskScore = Math.round(Math.min(100, Math.max(0,
+      Math.min(portVolAnnual / 0.4, 1) * 50 + Math.min(CVaR_95 / startValue / 0.5, 1) * 30 + HHI * 20)));
+    const riskLevel = riskScore > 70 ? 'Very High' : riskScore > 50 ? 'High' : riskScore > 30 ? 'Moderate' : 'Low';
+
+    // 4. Historical stress tests on the actual holdings.
+    const stressTests = stressTest(assets.map(a => ({ weight: a.weight, series: a.targetSeries, proxy: a.proxy, beta: a.beta })), STRESS_SCENARIOS)
+      .map(s => (s.available ? { ...s, dropVal: s.dropPct * startValue } : s));
+
+    // 5. Max-Sharpe weights (long-only random search on the same assumptions).
+    let bestSharpe = -Infinity, bestWeights = weights;
+    if (n > 1) {
+      for (let it = 0; it < 4000; it++) {
+        const raw = Array.from({ length: n }, () => -Math.log(Math.random() || 1e-12)); // uniform on the simplex
+        const sum = raw.reduce((a, b) => a + b, 0);
+        const w = raw.map(x => x / sum);
+        let mu = 0, v = 0;
+        for (let i = 0; i < n; i++) {
+          mu += w[i] * expectedAnnual[i];
+          for (let j = 0; j < n; j++) v += w[i] * w[j] * volsMonthly[i] * volsMonthly[j] * risk.corr[i][j];
+        }
+        const s = (mu - rfTarget) / Math.sqrt(Math.max(v * 12, 1e-8));
+        if (s > bestSharpe) { bestSharpe = s; bestWeights = w; }
       }
     }
+    const optimalWeights = assets.map((a, i) => ({ symbol: a.symbol, weight: bestWeights[i], priceInTarget: a.priceInTarget }));
 
-    const nVol = Math.min(portVolAnnual / 0.40, 1) * 30;
-    const nVix = Math.min(VIX / 40, 1) * 20;
-    const nHHI = Math.min(HHI / 1.0, 1) * 25;
-    const nCorr = Math.max(maxCorr, 0) * 25;
-    
-    let riskScore = Math.round(nVol + nVix + nHHI + nCorr);
-    riskScore = Math.min(Math.max(riskScore, 0), 100);
-    
-    let riskLevel = 'Low';
-    if(riskScore > 30) riskLevel = 'Moderate';
-    if(riskScore > 50) riskLevel = 'High';
-    if(riskScore > 70) riskLevel = 'Very High';
-
-    let projectedCAGR = Math.pow(p50 / totalInvestedConverted, 1 / T_years) - 1;
-    let inflationVal = Number(inflationRate) || 0;
-    let realCAGR = includeInflation ? ((1 + projectedCAGR) / (1 + (inflationVal/100))) - 1 : projectedCAGR;
-    let estimatedValueReal = includeInflation ? totalInvestedConverted * Math.pow(1 + realCAGR, T_years) : p50;
-
-    const sharpeRatio = (projectedCAGR - riskFreeRateAnnual) / portVolAnnual;
-
-    let pathsBelowMed = [];
-    for(let p=0; p<M_PATHS; p++) {
-      let r = Math.pow(terminalValues[p]/totalInvestedConverted, 1/T_years) - 1;
-      if (r < riskFreeRateAnnual) pathsBelowMed.push(r);
-    }
-    let stdDownside = pathsBelowMed.length > 0 ? math.std(pathsBelowMed) : 0.001;
-    if (stdDownside === 0) stdDownside = 0.001;
-    let sortino = (projectedCAGR - riskFreeRateAnnual) / stdDownside;
-
-    const stressTests = [
-      { name: "2008 Financial Crisis", dropPct: 0.55, dropVal: totalInvestedConverted * 0.55 },
-      { name: "2020 Covid Crash", dropPct: 0.35, dropVal: totalInvestedConverted * 0.35 },
-      { name: "Crisis Correlation (r=0.85)", dropPct: crisisVaR_95 / totalInvestedConverted, dropVal: crisisVaR_95 }
-    ];
-
-    const distributionPoints = [];
-    const stepDist = Math.floor(M_PATHS / 50);
-    for (let i = 0; i < M_PATHS; i += stepDist) {
-      distributionPoints.push(terminalValues[i]);
-    }
-
-    let bestSharpe = -999;
-    let bestWeights = assetData.map(a => a.weight);
-    
-    if (N > 1) {
-      for(let iter=0; iter<3000; iter++) {
-        let randWeights = Array(N).fill(0).map(() => Math.random());
-        let sumW = randWeights.reduce((a,b)=>a+b, 0);
-        randWeights = randWeights.map(w => w / sumW);
-        
-        let pRetAnn = 0;
-        for(let i=0; i<N; i++) pRetAnn += randWeights[i] * assetData[i].expectedReturnAnnual;
-        
-        let pVar = 0;
-        for(let i=0; i<N; i++) {
-          for(let j=0; j<N; j++) {
-            pVar += randWeights[i] * randWeights[j] * covMat[i][j] * 12;
-          }
-        }
-        let pVol = Math.sqrt(Math.max(pVar, 0.0001));
-        let pSharpe = (pRetAnn - riskFreeRateAnnual) / pVol;
-        
-        if (pSharpe > bestSharpe) {
-          bestSharpe = pSharpe;
-          bestWeights = [...randWeights];
-        }
-      }
-    }
-
-    const optimalWeights = assetData.map((a, i) => ({ symbol: a.symbol, weight: bestWeights[i] }));
-    const hasDividends = assetData.some(a => a.divYieldAnnual > 0);
-    const hasAdvancedModeling = true;
-
-    // UPGRADE 5: Real-World Tax Drag Modeling (LTCG in India)
-    let capitalGains = p50 - totalInvestedConverted;
+    // 6. Tax (India only) and inflation.
     let estimatedTax = 0;
-    if (capitalGains > 125000) {
-      estimatedTax = (capitalGains - 125000) * 0.125; // 12.5% LTCG over 1.25L
+    let taxNote = null;
+    const gain = p50 - startValue;
+    if (targetCurrency === 'INR') {
+      const wIndianEq = assets.reduce((s, a) => s + (a.isIndianEquity ? a.weight : 0), 0);
+      estimatedTax = estimateIndianTax({ gainIndianEquity: gain * wIndianEq, gainOther: gain * (1 - wIndianEq), years });
+      taxNote = 'Approximate Indian capital-gains tax on the median outcome (equity LTCG 12.5% above ₹1.25 lakh after 1 year, STCG 20%; other assets 12.5% after 2 years, else 30% slab assumed).';
+    } else {
+      taxNote = 'Tax is not estimated for non-INR portfolios.';
     }
     const netOfTaxValue = p50 - estimatedTax;
+    const deflator = Math.pow(1 + inflation, years);
+    const netOfTaxValueReal = netOfTaxValue / deflator;
+
+    const distributionPoints = [];
+    const stride = Math.max(1, Math.floor(sim.terminal.length / 50));
+    for (let i = 0; i < sim.terminal.length; i += stride) distributionPoints.push(sim.terminal[i]);
 
     const metricsPayload = {
-      assets: assetData.map(a => ({ symbol: a.symbol, weight: a.weight, beta: a.beta, pe: a.pe, isLimitedData: a.isLimitedData, liquidityPenalty: a.liquidityPenalty, sector: a.sector, geo: a.geo, divYieldAnnual: a.divYieldAnnual, sizePremium: a.sizePremium, valuePremium: a.valuePremium, fxDriftAnnual: a.fxDriftAnnual })),
-      portVolAnnual, VaR_95, CVaR_95, riskScore, riskLevel, projectedCAGR, realCAGR, estimatedValueReal,
-      p5, p10, p50, p90, sharpeRatio, sortino, HHI, stressTests, distributionPoints, trajectoryPath, optimalWeights, hasDividends, hasAdvancedModeling,
-      netOfTaxValue, estimatedTax, corMat,
-      macro: { VIX, US10Y, IN10Y, USDINR, riskFreeRateAnnual }
+      assets: assets.map((a, i) => ({
+        symbol: a.symbol, name: a.name, kind: a.kind, currency: a.currency, weight: a.weight, beta: a.beta, rawBeta: a.rawBeta,
+        expectedReturnAnnual: a.expectedReturnAnnual, volAnnual: volsMonthly[i] * Math.sqrt(12), fxCarry: a.fxCarry,
+        pe: a.pe, isLimitedData: risk.vols[i].limited, historyMonths: risk.vols[i].observations, liquidityPenalty: a.liquidityPenalty,
+        sector: a.sector, geo: a.geo, divYieldAnnual: a.divYieldAnnual,
+      })),
+      startValue, years, paths,
+      portVolAnnual, portExpectedReturn: portExpected,
+      VaR_95, CVaR_95, varHorizonLabel, probLoss, probBelowInflation,
+      riskScore, riskLevel, projectedCAGR, realCAGR,
+      p5, p10, p50, p90, sharpeRatio, sortino, HHI, stressTests, distributionPoints,
+      trajectoryPath: sim.trajectory, optimalWeights, hasDividends: false, hasAdvancedModeling: true,
+      netOfTaxValue, netOfTaxValueReal, estimatedValueReal: netOfTaxValueReal, estimatedTax, taxNote,
+      corMat: risk.corr,
+      macro: { VIX, US10Y, riskFreeRateAnnual: rfTarget },
+      assumptions: {
+        riskFree: { INR: riskFreeFor('INR', US10Y), USD: riskFreeFor('USD', US10Y) },
+        equityRiskPremium: { INR: erpFor('INR'), USD: erpFor('USD') },
+        inflation,
+        method: 'CAPM expected returns (beta shrunk toward 1; no premium for commodities/crypto) + interest-rate FX carry; 10-year monthly volatility and shrunk correlations in the target currency; Student-t (df 5) shocks with a 2%/month crash regime; annual rebalancing.',
+      },
+      notes,
     };
 
-    const groqApiKey = process.env.GROQ_API_KEY;
-    if (!groqApiKey) return generateFallback(metricsPayload, totalInvestedConverted);
-
     const prompt = `
-You are a senior portfolio analyst at a top-tier asset management firm. You will receive a structured JSON of pre-computed quantitative metrics for a client's portfolio. Your role is to interpret these numbers, identify the most critical risks and opportunities, and produce a coherent, specific, and actionable investment recommendation. You are NOT allowed to recalculate numbers.
+You are a senior portfolio analyst. You will receive pre-computed quantitative metrics for a client's portfolio. Interpret them, identify the most important risks and opportunities, and give specific, balanced suggestions. Do NOT recalculate or invent numbers; cite only values present in the payload. These are model estimates, not predictions or guarantees.
 
-All monetary values in the payload and in your narrative interpretations are represented in the target currency: ${targetCurrency}. Under no circumstances should you confuse this with any other currency.
+All monetary values are in ${targetCurrency}. VaR/CVaR are ${varHorizonLabel} figures; p5/p50/p90 are at the ${years.toFixed(2)}-year horizon. Stress tests replay real historical crises on these holdings (dropPct > 0 is a loss).
 
 METRICS PAYLOAD:
-${JSON.stringify(metricsPayload, null, 2)}
+${JSON.stringify({ ...metricsPayload, distributionPoints: undefined, trajectoryPath: undefined }, null, 2)}
 
-Produce ONLY a valid JSON object with the following exact keys:
+Produce ONLY a valid JSON object with these exact keys:
 {
   "narrativeSummary": "3-4 sentence plain-language summary of the portfolio's situation",
   "topRisk": "the single biggest risk in 1 sentence",
-  "macroImpact": "How macroeconomic variables specifically affect this portfolio. You must explain how the provided Macro variables (e.g. VIX, US10Y, IN10Y, USDINR) affect the specific regional stocks and asset classes (e.g. Metals, Global Equity, Indian Equity) present in the payload. Ensure you explicitly cite the values of the macro variables you reference.",
+  "macroImpact": "How interest rates, currency and market volatility in the payload affect these specific holdings, citing the values",
   "suggestions": [
-    {
-      "action": "Reduce Reliance Industries by 15%",
-      "reason": "Specific reason citing a metric from Layer 1",
-      "probableResult": "Reduces portfolio volatility by ~2.3%",
-      "urgency": "High"
-    }
+    { "action": "e.g. Trim the largest holding to under 25%", "reason": "cite a metric from the payload", "probableResult": "qualitative effect", "urgency": "High | Medium | Low" }
   ],
   "allocationVerdict": "Well-diversified | Concentrated | Overweight growth | Imbalanced"
 }`;
 
-    let parsedResult;
     try {
-      const aiResponse = await callAI(
-        [{ role: 'user', content: prompt }],
-        { temperature: 0.1, response_format: { type: "json_object" } }
-      );
-      
-      const raw = aiResponse.content || '{}';
-      const cleanJson = raw.match(/\{[\s\S]*\}/)?.[0] || '{}';
-      parsedResult = JSON.parse(cleanJson);
-    } catch(e) { 
-      throw new Error("Failed to parse AI output: " + e.message); 
+      const aiResponse = await callAI([{ role: 'user', content: prompt }], { temperature: 0.1, response_format: { type: 'json_object' } });
+      const cleanJson = (aiResponse.content || '').match(/\{[\s\S]*\}/)?.[0];
+      const parsed = cleanJson ? JSON.parse(cleanJson) : null;
+      if (!parsed?.narrativeSummary) throw new Error('AI returned no summary');
+      return NextResponse.json({ metrics: metricsPayload, ai: parsed });
+    } catch (err) {
+      console.warn('[Simulator] AI narrative unavailable:', err.message);
+      return generateFallback(metricsPayload);
     }
-
-    return NextResponse.json({ metrics: metricsPayload, ai: parsedResult });
-
   } catch (error) {
-    console.error('[Simulator AI Error]', error.message);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    console.error('[Simulator Error]', error);
+    return NextResponse.json({ error: 'Simulation failed. Please try again.' }, { status: 500 });
   }
 }
 
-function generateFallback(m, t) {
-  let suggestions = [];
-  if (m.riskScore > 70) suggestions.push({ action: "Reduce High-Beta Assets", reason: "Risk score exceeds 70.", probableResult: "Lowers volatility", urgency: "High" });
-  if (m.HHI > 0.35) suggestions.push({ action: "Diversify Holdings", reason: `HHI of ${m.HHI.toFixed(2)} indicates extreme concentration.`, probableResult: "Reduces idiosyncratic risk.", urgency: "High" });
-  if (m.macro.VIX > 25) suggestions.push({ action: "Add Defensive Assets", reason: "VIX implies high fear.", probableResult: "Hedges tail risk", urgency: "Medium" });
-  if (suggestions.length === 0) suggestions.push({ action: "Hold Current Allocation", reason: "Risk is within normal bounds.", probableResult: "Maintains current trajectory", urgency: "Low" });
+function isNum(x) {
+  return typeof x === 'number' && Number.isFinite(x);
+}
+
+function generateFallback(m) {
+  const suggestions = [];
+  const top = [...m.assets].sort((a, b) => b.weight - a.weight)[0];
+  if (top && top.weight > 0.35) suggestions.push({ action: `Reduce ${top.symbol} below ~25% of the portfolio`, reason: `It is ${(top.weight * 100).toFixed(0)}% of the portfolio (HHI ${m.HHI.toFixed(2)}).`, probableResult: 'Lower single-stock risk.', urgency: 'High' });
+  const worst = m.stressTests.filter(s => s.available).sort((a, b) => b.dropPct - a.dropPct)[0];
+  if (worst && worst.dropPct > 0.35) suggestions.push({ action: 'Add lower-correlation assets (e.g. bonds or gold)', reason: `In the ${worst.name} replay the portfolio falls ${(worst.dropPct * 100).toFixed(0)}%.`, probableResult: 'Smaller drawdowns in crises.', urgency: 'Medium' });
+  if (m.riskScore > 70) suggestions.push({ action: 'Lower overall volatility', reason: `Risk score ${m.riskScore}/100, volatility ${(m.portVolAnnual * 100).toFixed(0)}% a year.`, probableResult: 'Narrower range of outcomes.', urgency: 'High' });
+  if (!suggestions.length) suggestions.push({ action: 'Hold the current allocation and rebalance yearly', reason: `Risk score ${m.riskScore}/100 is within normal bounds.`, probableResult: 'Keeps the risk level stable.', urgency: 'Low' });
 
   return NextResponse.json({
     metrics: m,
     ai: {
-      narrativeSummary: "Pure deterministic rule-based analysis executed. AI was unreachable.",
-      topRisk: "High volatility limits short term prediction accuracy.",
-      macroImpact: `VIX at ${m.macro.VIX} indicates current market sentiment.`,
+      narrativeSummary: `Median projected growth is ${(m.projectedCAGR * 100).toFixed(1)}% a year with ${(m.portVolAnnual * 100).toFixed(0)}% annual volatility. There is a ${(m.probLoss * 100).toFixed(0)}% modelled chance of ending below the amount invested. (AI commentary unavailable — rule-based summary.)`,
+      topRisk: top && top.weight > 0.35 ? `Concentration: ${top.symbol} is ${(top.weight * 100).toFixed(0)}% of the portfolio.` : 'Broad market declines, which affect most holdings together.',
+      macroImpact: `Risk-free rate used: ${(m.macro.riskFreeRateAnnual * 100).toFixed(1)}%${isNum(m.macro.VIX) ? `; VIX ${m.macro.VIX.toFixed(1)}` : ''}.`,
       suggestions,
-      allocationVerdict: m.HHI > 0.35 ? "Concentrated" : "Diversified"
-    }
+      allocationVerdict: m.HHI > 0.35 ? 'Concentrated' : 'Well-diversified',
+    },
   });
 }
